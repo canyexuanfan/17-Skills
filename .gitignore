@@ -11,3 +11,7 @@ cookies*.txt
 __pycache__/
 *.pyc
 node_modules/
+
+# image-copyright-watermark 测试图由 tests/run_test.py 现场生成，不入库
+skills/image-copyright-watermark/tests/*.png
+skills/image-copyright-watermark/tests/*.jpg

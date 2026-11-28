@@ -6,7 +6,7 @@ description: 隐形版权水印技能。给图片嵌入肉眼不可见的盲水�
 description_zh: 给图片嵌入肉眼不可见的盲水印与属性署名双保险，盗图后可提取溯源取证，也支持清除自己图片的水印。纯本地运行，图片不上传。
 description_en: Embed invisible frequency-domain blind watermarks plus EXIF/tEXt copyright metadata into images, verify ownership by extracting the watermark after theft, and remove watermarks from your own images. Runs fully offline.
 category: content-creation
-version: 1.0.0
+version: 1.1.2
 author: 十七°
 agent_created: true
 ---
@@ -35,12 +35,24 @@ agent_created: true
 1. 按铁律2（同 image-compress）确认原图真实位置，产物放回原图文件夹。
 2. 让用户提供水印文本（建议含可识别标识如 `©十七°` 或 `@账号名`，10~30 字符为佳），密码默认 1（要保密就换）。
 3. 执行 embed（见下）。产物默认 PNG（无损保水印）；用户坚持 JPEG 时脚本自动走 q95+4:4:4 高保真。
-4. 交付时把 JSON 里的凭证三元组明确报给用户，嘱咐保存。
+4. **交付前自检**：对这张真实交付图跑一次 `robust_check.py`（一条命令跑「无损直读 + JPEG q85 平台二压 + 缩小50%回弹 + 转格式」四场景）。全 4/4 match 才算交付合格；出现 weak/no-match 说明该图纹理/尺寸不适合当前水印，需换更短文本或提高嵌入强度后重嵌。
+5. 交付时把 JSON 里的凭证三元组明确报给用户，嘱咐保存。
 
 ### 查验（被盗图溯源）
 1. 用户需提供凭证：水印文本 + 密码（+ wm_bits，嵌入时 JSON 有；若图片元数据没被剥，脚本也能自动读出）。
 2. 执行 verify。判定：`match`(≥0.9 命中) / `weak`(0.6~0.9，找更高质量版本再验) / `no-match` / `meta-only`(仅属性层存活=文件级倒手未被压缩)。
 3. 取证报告可直接给用户截图存证；涉及维权建议同时公证原图。
+
+### 换密码 / 换水印文本
+**唯一正确做法：拿无水印原图重新 embed，覆盖产物。**
+
+- 不能在已加水印的图上二次 embed——盲水印是频域加性修改，叠加会累积画质损失。
+- 图片元数据里**从不写 password**，所以"改密码"无法靠改元数据完成，必须重出图。
+- 重出后必须做两向校验，缺一不可：
+  1. 新凭据 verify → 应 `match`；
+  2. **旧 password 也跑一次 verify → 应 `no-match`**（确认旧钥匙确实失效，而不是新旧共存）。
+- wm_text 未变时 wm_bits 自然不变；文本变了则 wm_bits 会变，以新 embed 的 JSON 为准。
+- 原图若已丢失，只能先 `remove --mode destructive` 再重嵌，并明示画质损失。
 
 ### 清除
 1. 先问"有没有嵌入前的无水印原图？"——有：`--mode from-original --original 原图`，画质零损失。
@@ -56,6 +68,9 @@ agent_created: true
 
 # 查验（属性层自动读；盲水印层需凭证）
 {PY} {TOOL} verify --input "待检图" --password 7 --text "©十七° shiqidu@2026" --wm-bits 184
+
+# 交付前自检（对真实交付图跑四场景，须全 match）
+{PY} {TOOL_DIR}/robust_check.py --input "带水印图" --password 7 --text "©十七° shiqidu@2026" --wm-bits 184
 
 # 清除（优先原图重出）
 {PY} {TOOL} remove --input "带水印图" --mode from-original --original "无水印原图"
@@ -85,7 +100,14 @@ agent_created: true
 ## Resources
 
 - `scripts/watermark_tool.py`：三合一 CLI（embed/verify/remove），直接执行无需读入。
-- `requirements.txt`：Python 依赖清单，环境缺失时 `pip install -r requirements.txt`。
+- `scripts/robust_check.py`：交付前自检。对任意已加水印的真实图片跑四攻击场景（无损直读 / JPEG q85 / 缩小50%回弹 / 转格式），输出 `passed: n/4` 与逐场景 verdict。中间产物走临时目录并自动清理。
+
+## 环境备注
+
+- 依赖 `blind_watermark` / `opencv-python` / `PyWavelets` / `numpy` / `Pillow`。当前 Python 环境已装齐就直接跑，缺了执行 `pip install -r requirements.txt`。
+- 执行时设置 `PYTHONIOENCODING=utf-8`，避免中文水印文本在 Windows 控制台输出乱码。
+- embed 时 opencv 会打印 `Unsupported depth image for selected encoder is fallbacked to CV_8U` 警告——这是 PNG 16 位降 8 位的正常回退，不影响水印，忽略即可。
+- **产物路径尽量用纯 ASCII**。cv2 的 `imwrite` 遇到中文路径会**静默返回失败、不报错**（命令退出码非 0 但无 traceback，产物文件根本不存在），而 `blind_watermark.embed()` 内部正是 `cv2.imwrite`。命中该现象时：先把图写到英文临时目录，再用 `shutil.move` 移到中文目标目录。
 - `tests/run_test.py`：端到端回归测试（造图→嵌入→三攻击→验证），改动脚本后必跑。
 - `references/technique.md`：DWT-DCT-SVD 原理与鲁棒性实测细节（向较真的用户解释时用）。
 - `README.md` / `CHANGELOG.md` / `VALIDATION.md`：面向用户的介绍、版本记录与实测校验记录。
