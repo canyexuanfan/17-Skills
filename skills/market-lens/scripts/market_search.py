@@ -8,29 +8,60 @@ market-lens 检索评估引擎
   python market_search.py "需求描述" [--top 10] [--sources all|official_skills,official_experts,...] [--json] [--live]
   python market_search.py --check-name "候选名称" [--live]   # 发布前名称占用自检（精确+近似，命中占用时退出码 2）
 """
-import argparse, json, math, os, re, sys, time, heapq, subprocess, urllib.request, urllib.parse, uuid
+import argparse, json, math, os, re, sys, time, heapq, subprocess, shutil, urllib.request, urllib.parse, uuid
 from datetime import datetime, timezone
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.environ.get("MARKET_SCOUT_CONFIG") or os.path.join(BASE, "..", "config.json")
+
+# ---------------- 运行环境适配（换新电脑最容易踩的三处）----------------
+# 1) 中文 Windows 下 stdout 被重定向/走管道时默认 locale 编码（cp936），
+#    输出「⚡ ✅ ❌」等字符会抛 UnicodeEncodeError 直接中断整个检索。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # 非 TextIOWrapper（被重定向成裸流）时忽略
+        pass
+
+# 2) curl 定位：PATH 缺失时给出可操作提示，而不是一个裸 FileNotFoundError。
+CURL = shutil.which("curl") or "curl"
+_curl_checked = [None]
+
+def _curl_bin():
+    """返回可用 curl 路径；不可用则抛带处置建议的 RuntimeError。"""
+    if _curl_checked[0] is None:
+        _curl_checked[0] = bool(shutil.which("curl"))
+    if not _curl_checked[0]:
+        raise RuntimeError(
+            "未找到 curl 可执行文件，无法访问在线市场接口。"
+            "处理：Windows 10/11 自带 curl（C:\\Windows\\System32\\curl.exe），"
+            "若被精简系统移除，请安装 curl 或把其目录加入 PATH 后重试。")
+    return CURL
+
+# 3) 代理：新电脑常继承到失效的 HTTPS_PROXY（如 Clash 未启动仍设 127.0.0.1:33024），
+#    curl 默认会走它并全部失败。保留首次失败后用 --noproxy 直连重试的机会。
+_PROXY_ENV = any(os.environ.get(k) for k in
+                 ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"))
 
 # ---------------- 文本匹配 ----------------
 EN_TOKEN = re.compile(r"[a-zA-Z][a-zA-Z0-9_.-]{1,}")
 CN_RE = re.compile(r"[\u4e00-\u9fff]")
 
 def bigrams(text):
-    """中文取相邻双字，英文取小写词"""
+    """中文取相邻双字，英文取小写词。
+
+    全量索引 14.6 万条 × 3 字段 = 43 万次调用，是检索最大的开销点，故避免
+    Python 级逐字符循环：单字用 set.update(字符串)（C 级迭代），双字用生成器。
+    """
     out = set()
     if not text:
         return out
     for m in EN_TOKEN.finditer(text):
-        w = m.group(0).lower()
-        out.add(w)
+        out.add(m.group(0).lower())
     cn = "".join(CN_RE.findall(text))
-    for i in range(len(cn) - 1):
-        out.add(cn[i:i + 2])
-    for ch in cn:  # 单字也要给部分 credit（短查询）
-        out.add(ch)
+    if len(cn) > 1:
+        out.update(cn[i:i + 2] for i in range(len(cn) - 1))
+    out.update(cn)   # 单字也给部分 credit（短查询）
     return out
 
 def relevance(qgrams, text, weight=1.0):
@@ -132,6 +163,26 @@ def _meta_quality(r):
 def load_config():
     with open(CONFIG_PATH, encoding="utf-8") as f:
         return json.load(f)
+
+def src_path(meta):
+    """数据源文件绝对路径：相对路径一律以技能根目录为基准，不看 cwd。
+
+    config 里写的是 "data/xxx.ndjson"，语义是「技能包内的 data 目录」。
+    若按 cwd 解析，代理/用户在任意目录下调用（SKILL.md 教的正是
+    python "{SKILL_DIR}/scripts/market_search.py" --stats）就会全部误报
+    「文件缺失」，而文件其实好好躺在技能目录里——换电脑后极易被当成数据没建好。
+    """
+    p = (meta or {}).get("path") or ""
+    if p and not os.path.isabs(p):
+        p = os.path.normpath(os.path.join(BASE, "..", p))
+    return p
+
+def missing_hint(src):
+    """数据源缺失时给出与该源匹配的具体补齐方式（不同源的成本差一个量级）。"""
+    if src == "skillhub":
+        return ("SkillHub 社区市场与官方市场是两个独立源，约 24 万条，默认 pull_snapshot 不含它；"
+                "补齐：python scripts/pull_snapshot.py skillhub（8 并发，约 4 分钟）")
+    return "该源尚未建立本地索引；补齐：python scripts/pull_snapshot.py"
 
 def iter_ndjson(path):
     with open(path, encoding="utf-8") as f:
@@ -254,22 +305,42 @@ def search(query, cfg, sources, top):
         meta = cfg["sources"].get(src)
         if not meta:
             continue
-        path = meta["path"]
-        if path and not os.path.isabs(path):
-            path = os.path.normpath(os.path.join(BASE, "..", path))  # 相对路径基于技能根目录解析
+        path = src_path(meta)
         if not os.path.exists(path):
-            results[src] = {"error": f"数据文件不存在: {path}（可运行 scripts/pull_snapshot.py 构建本地索引，或加 --live 实时搜索）", "label": meta["label"]}
+            results[src] = {"error": f"数据文件不存在: {path}（{missing_hint(src)}；"
+                                     f"急着查单个需求可加 --live 走实时 API）",
+                            "label": meta["label"]}
             continue
         loader, _ = LOADERS[src]
         rows, vmax = loader(path)
         w = cfg.get("weights", {})
         # pass 1: 语料统计 + 匹配收集（gram 集只对匹配文档驻留内存）
+        # 预筛：14.6 万条 × 3 字段的 bigram 计算占检索耗时约 57%（实测 35s 里 20s）。
+        # 先用「整条文本是否出现任一查询 gram」做一次 C 级正则子串判断，不命中的
+        # 文档直接跳过——它不可能贡献 df（df 只统计含该 gram 的文档），也不会有分数。
+        # 注意必须 IGNORECASE：bigrams 会把英文词转小写，而原文本常是 "PDF"。
+        qkeys = set(qterms.keys())
+        prefilter = None
+        # 只用长度 ≥2 的 gram 建预筛正则：单个汉字（"发""票"）几乎出现在所有文本里，
+        # 拿它预筛等于不筛（实测 30s vs 精确词 16s）。纯单字查询则不做预筛。
+        pf_keys = [g for g in qkeys if len(g) >= 2]
+        if pf_keys:
+            try:
+                prefilter = re.compile(
+                    "|".join(re.escape(g) for g in sorted(pf_keys, key=len, reverse=True)),
+                    re.IGNORECASE)
+            except re.error:
+                prefilter = None
         N = 0
         df = {f: {} for f in FIELDS}
         sumdl = {f: 0 for f in FIELDS}
         matched = []  # (row, {field: gramset})
-        qkeys = qterms.keys()
         for r in rows:
+            if prefilter is not None:
+                txt = ((r["title"] or "") + "\x00" + (r["name"] or "")
+                       + "\x00" + (r["desc"] or ""))
+                if not prefilter.search(txt):
+                    continue
             gsets = {"title": bigrams(r["title"]), "name": bigrams(r["name"]),
                      "desc": bigrams(r["desc"])}
             N += 1
@@ -307,7 +378,8 @@ def search(query, cfg, sources, top):
         scored.sort(key=lambda x: -x[0])
         results[src] = {
             "label": meta["label"],
-            "scanned": N,
+            "scanned": len(rows),      # 全量条数（预筛后 N 只是候选数，不能拿它当"扫描量"）
+            "prefiltered": N if N < len(rows) else None,
             "matched": len(scored),
             "top": [
                 {
@@ -394,24 +466,32 @@ def render_radar_svg(cands, out_path, title="market-lens 六维评分"):
 
 # ---------------- 实时补搜 ----------------
 def _curl_json(url, method="GET", body=None, headers=None, timeout=30, retries=3, with_status=False):
-    """用 curl 子进程请求（本机 urllib 走 Clash TUN 有 SSL EOF 问题，curl 已验证稳定）"""
-    import subprocess, tempfile
+    """用 curl 子进程请求（本机 urllib 走 Clash TUN 有 SSL EOF 问题，curl 已验证稳定）
+
+    请求体统一走 stdin（--data-binary @-），不再落临时文件：
+    新电脑的用户名/TEMP 若含中文，curl 在 Windows 下按 ANSI 打开 @文件 会读不到内容，
+    表现为"接口返回空/非 JSON"这类极难排查的偶发失败。
+    """
     hdrs = {"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"}
     hdrs.update(headers or {})
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
-        if body is not None:
-            f.write(body if isinstance(body, str) else json.dumps(body))
-        body_fp = f.name
-    try:
-        for attempt in range(retries):
-            cmd = ["curl", "-s", "-X", method, url, "-H", "accept: application/json",
-                   "-H", "content-type: application/json", "--max-time", str(timeout),
-                   "-w", "\n__WB_STATUS__%{http_code}"]
-            if body is not None:
-                cmd += ["--data-binary", "@" + body_fp]
-            for k, v in hdrs.items():
-                cmd += ["-H", f"{k}: {v}"]
-            p = subprocess.run(cmd, capture_output=True, timeout=timeout + 10)
+    payload = None
+    if body is not None:
+        text = body if isinstance(body, str) else json.dumps(body)
+        payload = text.encode("utf-8")
+    base = [_curl_bin(), "-s", "-X", method, url,
+            "-H", "accept: application/json", "-H", "content-type: application/json",
+            "--max-time", str(timeout), "-w", "\n__WB_STATUS__%{http_code}"]
+    for k, v in hdrs.items():
+        base += ["-H", f"{k}: {v}"]
+    if payload is not None:
+        base += ["--data-binary", "@-"]
+    cmds = [base]
+    if _PROXY_ENV:  # 失效代理兜底：同一轮再直连试一次
+        cmds.append(base + ["--noproxy", "*"])
+    last_status = 0
+    for attempt in range(retries):
+        for cmd in cmds:
+            p = subprocess.run(cmd, input=payload, capture_output=True, timeout=timeout + 10)
             raw = p.stdout.decode("utf-8", errors="replace")
             status = 0
             if "__WB_STATUS__" in raw:
@@ -420,39 +500,81 @@ def _curl_json(url, method="GET", body=None, headers=None, timeout=30, retries=3
                     status = int(sc.strip())
                 except ValueError:
                     pass
+            last_status = status
             try:
                 d = json.loads(raw)
-                return (d, status) if with_status else d
             except json.JSONDecodeError:
-                if attempt == retries - 1:
-                    if with_status:
-                        return (None, status)
-                    raise
-                time.sleep(1 + attempt)
-    finally:
-        try:
-            os.unlink(body_fp)
-        except OSError:
-            pass
+                continue
+            return (d, status) if with_status else d
+        if attempt < retries - 1:
+            time.sleep(1 + attempt)
+    if with_status:
+        return (None, last_status)
+    raise RuntimeError(
+        f"接口未返回 JSON（最后一次 HTTP {last_status}）：{url[:120]}。"
+        + ("检测到代理环境变量，已尝试直连仍失败。" if _PROXY_ENV else "")
+        + "可能为网络抖动，重跑一次；持续失败请检查网络/代理设置。")
 
 def _qenc(params):
     """空格必须编成 %20（服务端不认 + 号）"""
     return urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
 
-def live_skillhub(query, top=10):
+def live_skillhub(query, top=10, with_total=False):
+    """SkillHub 实时检索。
+
+    坑位记录：
+    - 不能用 sortBy=downloads：keyword 是模糊匹配（"发票"能匹配到葡语 "Finanças"），
+      再按下载量排序，头部会被百万下载量的无关技能占满。实测同一关键词
+      downloads 排序首条是「技能发现·Find Skills」，默认排序首条才是相关的「InvoiceGen」。
+      不传 sortBy 即按源端相关性（score）排序。
+    - 记录里没有 owner 字段，真实命名空间在 ownerName / namespace.publicSlug。
+      原来取 s.get('owner') 恒为 None，导致 id 变成 "/slug"，下游深检必失败。
+    - sortBy=relevance 是非法参数（返回 total=None 的异常响应），别用。
+    """
     url = ("https://api.skillhub.cn/api/skills?" + _qenc(
-        {"page": 1, "pageSize": min(50, top * 2), "keyword": query, "sortBy": "downloads", "order": "desc"}))
+        {"page": 1, "pageSize": max(20, min(50, top * 2)), "keyword": query}))
     try:
         d = _curl_json(url)
-        items = d.get("data", {}).get("skills") or d.get("data", {}).get("items") or d.get("skills") or []
+        data = d.get("data") or {}
+        items = data.get("skills") or data.get("items") or d.get("skills") or []
+        total = data.get("total")
         out = []
         for s in items[:top]:
-            out.append({"title": s.get("name"), "id": f"{s.get('owner') or ''}/{s.get('slug') or ''}",
+            ns = s.get("namespace") or {}
+            owner = (s.get("ownerName")
+                     or (ns.get("handle") if isinstance(ns, dict) else "")
+                     or (ns.get("publicSlug") if isinstance(ns, dict) else "")
+                     or (s.get("upstream_owner_login") or ""))
+            out.append({"title": s.get("name"), "slug": s.get("slug") or "",
+                        "id": (owner + "/" + (s.get("slug") or "")) if owner else (s.get("slug") or ""),
                         "downloads": s.get("downloads"), "stars": s.get("stars"),
-                        "version": s.get("version"), "desc": (s.get("description") or "")[:200]})
-        return out
+                        "version": s.get("version"), "verified": s.get("verified"),
+                        "desc": (s.get("description_zh") or s.get("description") or "")[:200]})
+        return (out, total) if with_total else out
     except Exception as e:
-        return [{"error": str(e)}]
+        err = [{"error": str(e)}]
+        return (err, None) if with_total else err
+
+# 认证失败原因（供上层拼出可操作提示；EXCEPT: pass 会让用户完全无从判断）
+_AUTH_DIAG = []
+
+def read_cookie(auth):
+    """cookie 兜底读取：config.auth.cookie_file > 默认位置 ~/.workbuddy/market-lens-cookie.txt。
+
+    新电脑不想装任何解密组件时，把浏览器 cookie 存到默认位置即可开箱可用。
+    返回 (cookie, 文件路径)；都没有则 ("", "")。
+    """
+    default_path = os.path.join(os.path.expanduser("~"), ".workbuddy", "market-lens-cookie.txt")
+    for p in (auth.get("cookie_file") or "", default_path):
+        if not p or not os.path.isfile(p):
+            continue
+        try:
+            c = open(p, encoding="utf-8").read().strip()
+        except OSError:
+            continue
+        if c:
+            return c, p
+    return "", ""
 
 def _load_bearer(cfg):
     """零配置认证：从用户本机 WorkBuddy 客户端登录态解密 Bearer accessToken。
@@ -464,15 +586,19 @@ def _load_bearer(cfg):
       1) 环境变量 WORKBUDDY_BEARER_TOKEN（显式指定）
       2) 本机登录态（wb_auth.load_token_best 自包含解密，兼容 5.6.2+ AES-256-GCM
          加密信封）：Windows %LOCALAPPDATA%/APPDATA、macOS ~/Library/Application
-         Support、Linux ~/.config 下的 CodeBuddyExtension/Data/Public/auth/
-         workbuddy-desktop.info，以及 ~/.workbuddy/auth 兜底路径。uid 取登录态
-         account.uid。
-    返回 (token|None, uid|None, 来源说明)。
+         Support、Linux ~/.config 下的 CodeBuddyExtension / WorkBuddyExtension
+         /Data/Public/auth/workbuddy-desktop.info，以及 ~/.workbuddy/auth 兜底路径。
+         uid 取登录态 account.uid。
+    返回 (token|None, uid|None, 来源说明)。失败原因写入 _AUTH_DIAG。
     """
+    del _AUTH_DIAG[:]
     tok = os.environ.get("WORKBUDDY_BEARER_TOKEN", "").strip()
     if tok:
         return tok, (os.environ.get("WORKBUDDY_USER_ID")
                      or (cfg.get("auth", {}).get("user_id") or "")), "环境变量"
+    if not os.path.isfile(os.path.join(BASE, "wb_auth.py")):
+        _AUTH_DIAG.append("技能包缺少 scripts/wb_auth.py（安装包不完整，建议重新安装技能）")
+        return None, None, "本机登录态不可用"
     try:
         import wb_auth  # 与本脚本同目录的自包含凭证模块
         token, _dom, path = wb_auth.load_token_best()
@@ -483,19 +609,17 @@ def _load_bearer(cfg):
         except Exception:
             uid = (cfg.get("auth", {}).get("user_id") or "")
         return token, uid, "本机客户端登录态（自动解密）"
-    except Exception:
-        pass
+    except Exception as e:
+        _AUTH_DIAG.append("本机登录态解密失败：%s" % str(e).replace("\n", " ")[:300])
     return None, None, "本机登录态不可用（可设置 WORKBUDDY_BEARER_TOKEN 或 auth.cookie_file）"
 
-def live_official(query, cfg, kind="skills", top=10):
+def _auth_headers(cfg, top=None):
+    """组装门户接口请求头；返回 (headers, bearer, bearer_src, cookie) 或 (None, ...) 表示无凭据。"""
     auth = cfg.get("auth", {})
     bearer, uid, bearer_src = _load_bearer(cfg)
-    cookie = open(auth["cookie_file"], encoding="utf-8").read().strip() if os.path.exists(auth.get("cookie_file", "")) else ""
+    cookie, _csrc = read_cookie(auth)
     if not bearer and not cookie:
-        return [{"error": "无可用凭据。优先路径（零配置）：确保 WorkBuddy 客户端已在本机登录；"
-                          "兜底路径：浏览器打开 www.workbuddy.cn/app → F12 → Network → 刷新 → "
-                          "找任意 /portal/ 请求 → Copy as cURL → 把其中 cookie 整行存入 "
-                          "config.json 的 auth.cookie_file 指向的文件"}]
+        return None, bearer, bearer_src, cookie
     headers = {
         "accept": "application/json", "content-type": "application/json",
         "origin": "https://www.workbuddy.cn",
@@ -508,6 +632,22 @@ def live_official(query, cfg, kind="skills", top=10):
         headers["authorization"] = "Bearer " + bearer   # 已实测门户接口接受 Bearer
     else:
         headers["cookie"] = cookie
+    return headers, bearer, bearer_src, cookie
+
+def _no_cred_error():
+    diag = ("；".join(_AUTH_DIAG) + "。") if _AUTH_DIAG else ""
+    return ("无可用凭据，在线接口未调用。诊断：" + (diag or "登录态与 cookie 均不可用。")
+            + "解决任选其一：① 确保 WorkBuddy 客户端已在本机登录并保持运行"
+              "（5.6.2+ 的 atRestSecretKey 只驻留客户端进程内存，客户端未启动则无法解密）；"
+              "② 把浏览器 cookie 存到 ~/.workbuddy/market-lens-cookie.txt"
+              "（或 config.json 的 auth.cookie_file 指向的文件）；"
+              "③ 设环境变量 WORKBUDDY_BEARER_TOKEN 直接给令牌")
+
+def live_official(query, cfg, kind="skills", top=10):
+    auth = cfg.get("auth", {})
+    headers, bearer, bearer_src, cookie = _auth_headers(cfg)
+    if headers is None:
+        return [{"error": _no_cred_error()}]
     req_body = None
     if kind == "skills":
         url = ("https://www.workbuddy.cn/portal/enterprises/personal/skill-market/list?"
@@ -534,6 +674,7 @@ def live_official(query, cfg, kind="skills", top=10):
             out.append({
                 "title": it.get("display_name") or it.get("display_name_zh") or it.get("agent_name"),
                 "id": it.get("skill_id") or it.get("expert_id"),
+                "name": it.get("name"),          # 英文 slug，名称占用自检必须比对它
                 "desc": (it.get("description_zh") or it.get("description") or "")[:200],
                 "use_stat": it.get("use_stat"),
             })
@@ -751,6 +892,29 @@ def _fm_keys(content):
             keys.append(m.group(1).lower())
     return keys
 
+def _zip_entry_name(info):
+    """修正 zip 内非 UTF-8 文件名（打包端处于中文/GBK 环境时常见乱码）。
+
+    zip 规范：未置 UTF-8 标志位(0x800) 时文件名按 cp437 存储。中文名文件在别的机器上
+    解出来是 "ä½ å¥½" 这类乱码，会让 SKILL.md 识别、目录判定与安全检查整体失效
+    ——换电脑、或检查别人打的包时很容易踩到。
+    """
+    name = info.filename
+    if getattr(info, "flag_bits", 0) & 0x800:
+        return name
+    try:
+        raw = name.encode("cp437")
+    except UnicodeEncodeError:
+        return name
+    for enc in ("utf-8", "gbk"):
+        try:
+            fixed = raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+        if fixed != name:
+            return fixed
+    return name
+
 def _inspect_zip(zip_path, market_desc=""):
     """解包并分析技能包内容，返回质量信号"""
     signals = {"files": [], "skmd_len": 0, "skmd_has_frontmatter": False,
@@ -768,8 +932,9 @@ def _inspect_zip(zip_path, market_desc=""):
             for info in z.infolist():
                 if info.is_dir():
                     continue
+                fname = _zip_entry_name(info)      # 修正 cp437 乱码文件名
                 signals["total_bytes"] += info.file_size
-                low = info.filename.lower()
+                low = fname.lower()
                 if "/scripts/" in low or low.startswith("scripts/"):
                     signals["has_scripts_dir"] = True
                 if "/references/" in low or low.startswith("references/"):
@@ -780,7 +945,7 @@ def _inspect_zip(zip_path, market_desc=""):
                 if ext in (".py", ".js", ".ts", ".sh", ".ps1", ".rb", ".go"):
                     signals["script_files"] += 1
                     signals["languages"][ext] = signals["languages"].get(ext, 0) + 1
-                signals["files"].append(info.filename)
+                signals["files"].append(fname)
                 # 读小文本文件分析
                 if info.file_size < 512 * 1024 and ext in (".md", ".py", ".js", ".ts", ".sh", ".json", ".yaml", ".yml", ".txt", ".ps1"):
                     try:
@@ -789,7 +954,7 @@ def _inspect_zip(zip_path, market_desc=""):
                         continue
                     if ext in (".py", ".js", ".ts", ".sh", ".ps1"):
                         signals["script_lines"] += content.count("\n") + 1
-                    if low.endswith("skill.md") or low.endswith("skill.yaml") or (info.filename.count("/") == 0 and low.endswith(".md")):
+                    if low.endswith("skill.md") or low.endswith("skill.yaml") or (fname.count("/") == 0 and low.endswith(".md")):
                         signals["skmd_len"] = max(signals["skmd_len"], len(content))
                         if content.lstrip().startswith("---"):
                             signals["skmd_has_frontmatter"] = True
@@ -797,7 +962,7 @@ def _inspect_zip(zip_path, market_desc=""):
                         if fm:
                             signals["skmd_desc_mismatch"] = _desc_consistency(fm, market_desc)
                         signals["fm_keys"] = sorted(set(signals["fm_keys"]) | set(_fm_keys(content)))
-                    _scan_text(content, info.filename, signals)
+                    _scan_text(content, fname, signals)
     except zipfile.BadZipFile:
         signals["errors"].append("zip 文件损坏")
     return signals
@@ -850,10 +1015,26 @@ def _quality_verdict(sg, market_desc=""):
 CACHE_DIR = os.path.join(BASE, "..", "cache")
 
 def _download_skill_zip(du, zp):
-    """下载技能包到缓存路径，返回是否成功"""
-    cmd = ["curl", "-s", "-L", "-o", zp, du, "--max-time", "120",
+    """下载技能包到缓存路径，返回是否成功。
+
+    走 curl stdout 再由 Python 落盘，不用 curl -o：curl 在 Windows 上按 ANSI 解析
+    输出路径，用户名含中文时（`C:\\Users\\张三\\...`）会写不出文件或写到乱码路径，
+    表现为"下载失败（网络抖动可重跑）"——重跑一百次也没用。
+    """
+    cmd = [_curl_bin(), "-s", "-L", du, "--max-time", "120",
            "-H", "user-agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/156.0.0.0"]
-    subprocess.run(cmd, capture_output=True, timeout=150)
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=150)
+    except Exception:
+        return False
+    data = p.stdout or b""
+    if len(data) < 100 or len(data) > 200 * 1024 * 1024:
+        return False
+    try:
+        with open(zp, "wb") as f:
+            f.write(data)
+    except OSError:
+        return False
     return os.path.exists(zp) and os.path.getsize(zp) > 100
 
 def _inspect_one_official(s):
@@ -889,19 +1070,63 @@ def _inspect_one_official(s):
     out["quality_score"] = score
     return out
 
+def _live_skill_by_id(sid, cfg):
+    """按 skill_id 实时反查官方技能记录（列表接口 keyword 支持 id 子串命中）。
+
+    没有本地索引的新电脑上，这是 --inspect 唯一的可用来源；完全不依赖离线快照。
+    返回记录 dict；无凭据/未命中返回 None（原因写入 _AUTH_DIAG）。
+    """
+    headers, _bearer, bearer_src, _cookie = _auth_headers(cfg)
+    if headers is None:
+        return None
+    url = ("https://www.workbuddy.cn/portal/enterprises/personal/skill-market/list?"
+           + _qenc({"source": "builtin", "page": 1, "page_size": 10, "keyword": sid}))
+    try:
+        d, status = _curl_json(url, method="POST", headers=headers, with_status=True)
+    except Exception as e:
+        _AUTH_DIAG.append("实时反查 %s 失败：%s" % (sid, str(e)[:160]))
+        return None
+    if status == 401:
+        _AUTH_DIAG.append("接口返回 401（凭据来源：%s），令牌已失效" % bearer_src)
+        return None
+    items = ((d or {}).get("data") or {}).get("items") or []
+    for it in items:
+        if it.get("skill_id") == sid:
+            return it
+    return None
+
 def inspect_official_skills(skill_ids, cfg):
-    """批量深检：一次扫描索引定位全部 download_url（避免每个 id 重扫 43k 条）"""
+    """批量深检：优先扫索引定位 download_url；索引缺失或未收录时按 id 实时反查。
+
+    原始实现只认本地快照，导致换新电脑（无 data/ 索引）时 --inspect 完全不可用，
+    即使检索走 --live 拿到了 id 也深检不了。
+    """
     src = cfg["sources"]["official_skills"]
     wanted = set(skill_ids)
     found = {}
-    for s in iter_ndjson(src["path"]):
-        sid = s.get("skill_id")
-        if sid in wanted:
-            found[sid] = s
-            if len(found) == len(wanted):
-                break
-    return [({**{"id": sid}, "error": "skill_id 不在本地快照中"} if sid not in found
-             else _inspect_one_official(found[sid])) for sid in skill_ids]
+    path = src.get("path") or ""
+    if path and not os.path.isabs(path):
+        path = os.path.normpath(os.path.join(BASE, "..", path))   # 相对路径基于技能根目录
+    if path and os.path.exists(path):
+        for s in iter_ndjson(path):
+            sid = s.get("skill_id")
+            if sid in wanted:
+                found[sid] = s
+                if len(found) == len(wanted):
+                    break
+    out = []
+    for sid in skill_ids:
+        rec = found.get(sid)
+        if rec is None:                      # 快照缺失/未收录 → 实时反查兜底
+            rec = _live_skill_by_id(sid, cfg)
+        if rec is None:
+            hint = ("；".join(_AUTH_DIAG) + "。") if _AUTH_DIAG else ""
+            out.append({"id": sid,
+                        "error": "skill_id 不在本地快照中，实时反查也未命中。" + hint
+                                 + "确认 id 是否正确；或先运行 scripts/pull_snapshot.py 建本地索引"})
+        else:
+            out.append(_inspect_one_official(rec))
+    return out
 
 SH_FILE_BASE = "https://api.skillhub.cn/api/v1/skills"
 
@@ -911,7 +1136,7 @@ def _skillhub_fetch_file(slug, ns, path, retries=3):
     url = f"{SH_FILE_BASE}/{urllib.parse.quote(slug)}/file?" + _qenc(
         {"namespace": ns, "path": path})
     for i in range(retries):
-        cmd = ["curl", "-s", "-L", "--max-time", "30",
+        cmd = [_curl_bin(), "-s", "-L", "--max-time", "30",
                "-H", "user-agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/156.0.0.0", url]
         p = subprocess.run(cmd, capture_output=True, timeout=40)
         content = p.stdout.decode("utf-8", errors="replace")
@@ -927,22 +1152,32 @@ def inspect_skillhub_skill(owner_slug, cfg):
       /versions 端点 → keen/sanbu 安全报告状态
     复用与官方包同一套 6 项质量检查。owner_slug 形如 'user_xxx/slug'。
     """
-    owner, slug = owner_slug.split("/", 1)
+    # 用户可能只给 slug（不带 owner 前缀），此时 split 会抛 ValueError 让整条命令崩掉；
+    # 允许缺省 owner，真正的 namespace 下面从命中记录的 namespace.handle 取。
+    if "/" in owner_slug:
+        owner, slug = owner_slug.split("/", 1)
+    else:
+        owner, slug = "", owner_slug
     # 1) 详情（市场描述/发布者/下载量）
+    # pageSize=5 + sortBy=downloads 时，通用 slug（如 "pdf"）的前 5 条全是高下载量技能，
+    # 目标技能排不进来就会误报「未找到」。放宽候选池并用默认相关性排序。
     d = _curl_json("https://api.skillhub.cn/api/skills?" + _qenc(
-        {"page": 1, "pageSize": 5, "keyword": slug, "sortBy": "downloads", "order": "desc"}))
-    items = d.get("data", {}).get("skills") or []
+        {"page": 1, "pageSize": 30, "keyword": slug}))
+    items = (d.get("data") or {}).get("skills") or []
     hit = next((s for s in items if s.get("slug") == slug), None)
     if not hit:
         return {"error": f"SkillHub 未找到 {owner_slug}"}
     desc = hit.get("description_zh") or hit.get("description") or ""
     ns = (hit.get("namespace") or {}).get("handle") or owner
+    # publisher 字段在该 API 里不存在（恒为 None），认证信息实际在 verified / ownerName
     pub = hit.get("publisher") or {}
     out = {
         "title": hit.get("name"), "id": owner_slug, "version": hit.get("version"),
         "downloads": hit.get("downloads"), "installs": hit.get("installs"),
         "stars": hit.get("stars"),
-        "publisher": {"name": pub.get("name"), "verified": pub.get("verified"),
+        "publisher": {"name": pub.get("name") or hit.get("ownerName") or ns,
+                      "verified": pub.get("verified") if pub.get("verified") is not None
+                      else bool(hit.get("verified")),
                       "certified": pub.get("certifiedName")},
         "homepage": hit.get("homepage"),
         "desc_full_len": len(desc), "desc": desc[:600],
@@ -1028,7 +1263,10 @@ def render_md(query, results):
             lines.append("")
             continue
         if "scanned" in res:
-            lines.append(f"- 扫描 {res['scanned']} 条，命中 {res.get('matched', len(res['top']))} 条，返回 Top {len(res['top'])}")
+            pf = res.get("prefiltered")
+            extra = f"（预筛候选 {pf}）" if pf else ""
+            lines.append(f"- 扫描 {res['scanned']} 条{extra}，命中 {res.get('matched', len(res['top']))} 条，"
+                         f"返回 Top {len(res['top'])}")
         elif res["top"] and isinstance(res["top"][0], dict) and "error" in res["top"][0]:
             lines.append(f"- ⚠ 实时接口异常: {res['top'][0]['error']}")
         else:
@@ -1118,10 +1356,17 @@ def render_inspect(r):
 def show_stats(cfg):
     """数据源新鲜度自检"""
     lines = ["# market-lens 数据源状态", ""]
+    meta_rec = {}
+    try:
+        with open(os.path.join(os.path.dirname(src_path(cfg["sources"]["official_skills"])),
+                              ".meta.json"), encoding="utf-8") as f:
+            meta_rec = json.load(f)
+    except Exception:
+        meta_rec = {}
     for name, meta in cfg["sources"].items():
-        p = meta["path"]
+        p = src_path(meta)
         if not os.path.exists(p):
-            lines.append(f"- ⚠ **{meta['label']}**: 文件缺失 {p}（需重建）")
+            lines.append(f"- ⚠ **{meta['label']}**: 文件缺失（{missing_hint(name)}）")
             continue
         mt = os.path.getmtime(p)
         age_d = (time.time() - mt) / 86400
@@ -1134,17 +1379,41 @@ def show_stats(cfg):
             except Exception:
                 n = "-"
         warn = " ⚠ **数据较旧，建议重建**" if age_d > 7 else ""
-        lines.append(f"- **{meta['label']}**: {n} 条 ｜ 快照 {mt_s}（{age_d:.1f} 天前）{warn}")
+        # 完整性：本地条数 vs 源端 total（pull_snapshot 落盘的实测值）
+        rec = meta_rec.get(name) or {}
+        src_total = rec.get("source_total")
+        comp = ""
+        if isinstance(n, int) and isinstance(src_total, int) and src_total > 0:
+            gap = src_total - n
+            if rec.get("truncated"):
+                # 用户主动选的 Top-N 模式（如 skillhub 取下载量前 5 万），不是"该拉没拉全"
+                comp = (f" ｜ ℹ 按配置取 Top {n}（源端 {src_total}），长尾 {gap} 条未覆盖；"
+                        f"要全量请跑 pull_snapshot.py skillhub-all")
+            elif gap > src_total * 0.02:
+                comp = (f" ｜ ⚠ **不完整**：源端 {src_total} 条，缺 {gap} 条（{gap / src_total * 100:.1f}%），"
+                        f"检索/自检会漏判 → 重跑 pull_snapshot")
+            else:
+                comp = f" ｜ ✅ 完整（源端 {src_total} 条）"
+        lines.append(f"- **{meta['label']}**: {n} 条 ｜ 快照 {mt_s}（{age_d:.1f} 天前）{warn}{comp}")
     cache = sorted(os.listdir(CACHE_DIR)) if os.path.isdir(CACHE_DIR) else []
     lines.append("")
     lines.append(f"- 深检缓存: {len(cache)} 个技能包（{CACHE_DIR}）")
     auth = cfg.get("auth", {})
     cf = auth.get("cookie_file", "")
-    if os.path.exists(cf):
-        age = (time.time() - os.path.getmtime(cf)) / 86400
-        lines.append(f"- 登录 Cookie: {age:.1f} 天前更新（7 天过期，过期后 live 会 401）")
+    # 认证实况：不能只看 cookie —— 零配置 Bearer 可用时 cookie 缺失是正常状态，
+    # 旧逻辑会误报"live 不可用"，把用户引去配 cookie（换电脑时尤其误导）。
+    bearer, _uid, bsrc = _load_bearer(cfg)
+    cookie, csrc = read_cookie(auth)
+    if bearer:
+        lines.append(f"- 认证：✅ 可用（{bsrc}）")
+    elif cookie:
+        lines.append(f"- 认证：✅ 可用（cookie：{csrc}）")
     else:
-        lines.append("- ⚠ 登录 Cookie 文件缺失，live/官方实时不可用")
+        diag = ("；".join(_AUTH_DIAG) + "。") if _AUTH_DIAG else ""
+        lines.append("- 认证：❌ 不可用 —— 官方源 live 查询/深检会被跳过。" + (("诊断：" + diag) if diag else ""))
+    if cf and os.path.exists(cf):
+        age = (time.time() - os.path.getmtime(cf)) / 86400
+        lines.append(f"- 备用 Cookie: {age:.1f} 天前更新（7 天过期，过期后 live 会 401）")
     return "\n".join(lines)
 
 # ---------------- 发布前名称占用自检 ----------------
@@ -1167,12 +1436,10 @@ def check_name(name, cfg, sources, top=5):
         meta = cfg["sources"].get(src)
         if not meta:
             continue
-        path = meta["path"]
-        if path and not os.path.isabs(path):
-            path = os.path.normpath(os.path.join(BASE, "..", path))
+        path = src_path(meta)
         if not os.path.exists(path):
             lines.append(f"[{meta['label']}] ⚠ 数据缺失: {path}")
-            lines.append("    → 该源未被本次自检覆盖！可运行 scripts/pull_snapshot.py 建索引后重跑，或加 --live 实时校验")
+            lines.append(f"    → {missing_hint(src)}。该源未被本次自检覆盖！也可加 --live 做实时校验")
             continue
         loader, _ = LOADERS[src]
         rows, _ = loader(path)
@@ -1205,21 +1472,174 @@ def check_name_live(name, cfg, top=10):
     """名称占用自检的实时补充：查在线 API 关键词命中里是否有精确同名（覆盖快照之后新上架的）。失败不影响离线结论。"""
     tgt = _norm_name(name)
     out = []
-    hits = live_skillhub(name, top)
+    # 名称自检要比检索看得更宽：重度依赖 SkillHub 时，top=10 的候选池根本不足以证明"没人占用"
+    hits, kh_total = live_skillhub(name, max(top, 30), with_total=True)
     for it in hits:
         if it.get("error"):
             out.append(f"[SkillHub·实时] 跳过: {it['error'][:80]}")
             continue
-        if tgt in {_norm_name(it.get("title")), _norm_name(it.get("id", "").split("/")[-1])}:
+        cand = {_norm_name(it.get("title")), _norm_name(it.get("slug", "")),
+                _norm_name(it.get("id", "").split("/")[-1])}
+        cand.discard("")
+        if tgt in cand:
             out.append(f"[SkillHub·实时] ❌ 已占用: {it.get('id')}  ver={it.get('version')}")
+    # 实时只比对前 N 条命中；本地没有 skillhub 索引时，社区市场 24 万条整体是盲区，必须说清楚
+    kh_path = (cfg["sources"].get("skillhub") or {}).get("path", "")
+    if kh_path and not os.path.isabs(kh_path):
+        kh_path = os.path.normpath(os.path.join(BASE, "..", kh_path))
+    if not (kh_path and os.path.exists(kh_path)):
+        seen_n = len([h for h in hits if not h.get("error")])
+        out.append(f"[SkillHub·实时] ⚠ 仅比对实时命中前 {seen_n} 条"
+                   + (f"（该关键词在 SkillHub 共命中 {kh_total} 条）" if kh_total else "")
+                   + "；本地无 SkillHub 索引，社区市场约 24 万条未做全量比对。"
+                     "要杜绝重名风险请先跑 python scripts/pull_snapshot.py skillhub")
     lo = live_official(name, cfg, "skills", top)
     for it in lo:
         if it.get("error"):
             out.append(f"[官方技能·实时] 跳过: {it['error'][:80]}")
             continue
-        if tgt in {_norm_name(it.get("title"))}:
-            out.append(f"[官方技能·实时] ❌ 已占用: {it.get('title')}  id={it.get('id')}")
+        # 必须同时比对 slug(name) 与中文 display_name：市场记录的 title 常是中文，
+        # 只比 title 时用英文名自检会全部漏判（实测 "market-lens" 明明已占用却报未占用）。
+        variants = {_norm_name(it.get("title")), _norm_name(it.get("name"))}
+        variants.discard("")
+        if tgt in variants:
+            out.append(f"[官方技能·实时] ❌ 已占用: {it.get('title')}（{it.get('name')}）  "
+                       f"id={it.get('id')}")
+        elif any(v and (tgt in v or v in tgt) and abs(len(v) - len(tgt)) <= 10 for v in variants):
+            out.append(f"[官方技能·实时] ⚠ 近似占用: {it.get('title')}（{it.get('name')}）"
+                       f"  id={it.get('id')} —— 易混淆，建议换名")
     return out
+
+# ---------------- 发布前打包自检 ----------------
+# 踩过的坑：源码 config.json 残留开发机绝对路径与 cookie 文件路径、user_id 是自己的 uid、
+# 目录里躺着 cache/ 42 个 zip 和 data/ 200MB 索引。任何一项被打进包，用户装上就是全源失效
+# 或凭据泄露。故打包前强制过一遍（只读，不修改任何文件）。
+PKG_REQUIRED = ["SKILL.md", "config.json", "scripts/market_search.py",
+                "scripts/wb_auth.py", "scripts/pull_snapshot.py"]
+PKG_FORBID_DIRS = {"cache", "data", "__pycache__", ".git", ".idea", "node_modules", ".vscode"}
+PKG_FORBID_EXT = {".pyc", ".pyo", ".zip", ".ndjson", ".log", ".tmp", ".bak"}
+PKG_SCAN_EXT = {".json", ".md", ".py", ".txt", ".yaml", ".yml", ".sh", ".ps1"}
+PKG_MAX_FILE = 2 * 1024 * 1024      # 单文件 2MB 上限（图标等二进制除外）
+PKG_DEV_PATH_RE = re.compile(r"[A-Za-z]:[\\/](?:Users|workbuddy|Trae|zcode|questions)", re.I)
+PKG_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
+PKG_ABS_DATA_RE = re.compile(r"^[A-Za-z]:[\\/]|^/")
+
+def check_package(skill_root=None):
+    """发布前打包自检：返回 (报告行, 问题数)。只读，不改文件。"""
+    root = os.path.normpath(skill_root or os.path.join(BASE, ".."))
+    lines = [f"发布前打包自检：{root}", ""]
+    problems = [0]
+
+    def chk(ok, good, bad_msg):
+        lines.append(("✅ " if ok else "❌ ") + (good if ok else bad_msg))
+        if not ok:
+            problems[0] += 1
+
+    def warn(ok, good, warn_msg):
+        lines.append(("✅ " if ok else "⚠ ") + (good if ok else warn_msg))
+
+    # 1) 必需文件
+    for rel in PKG_REQUIRED:
+        p = os.path.join(root, rel.replace("/", os.sep))
+        chk(os.path.isfile(p), f"必需文件存在：{rel}", f"缺少必需文件：{rel}")
+
+    # 2) config.json 可移植性（最致命的换机坑）
+    cfg_p = os.path.join(root, "config.json")
+    cfg = {}
+    try:
+        with open(cfg_p, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception as e:
+        chk(False, "", f"config.json 读取失败：{e}")
+    abs_paths = []
+    for name, meta in (cfg.get("sources") or {}).items():
+        p = str(meta.get("path") or "")
+        if p and (PKG_ABS_DATA_RE.search(p) or not p.replace("\\", "/").startswith("data/")):
+            abs_paths.append(f"{name}: {p}")
+    chk(not abs_paths, "数据源路径均为相对 data/ 路径（换机能正确解析）",
+        "数据源路径非相对 data/，换机后必然报『数据文件不存在』：\n     " + "\n     ".join(abs_paths))
+    auth = cfg.get("auth") or {}
+    chk(not (auth.get("cookie_file") or "").strip(),
+        "auth.cookie_file 为空（未打包个人 cookie 路径）",
+        f"auth.cookie_file 非空，会泄露本机路径/凭据：{auth.get('cookie_file')}")
+    chk(not (auth.get("user_id") or "").strip(),
+        "auth.user_id 为空（不冒充作者身份发起请求）",
+        f"auth.user_id 非空，所有用户都会带上作者的 uid：{auth.get('user_id')}")
+
+    # 3) 目录卫生 + 大文件
+    junk_dirs, junk_files, big_files = [], [], []
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = os.path.relpath(dirpath, root)
+        for d in list(dirnames):
+            if d in PKG_FORBID_DIRS:
+                junk_dirs.append(os.path.normpath(os.path.join(rel_dir, d)))
+                dirnames.remove(d)
+        for fn in filenames:
+            p = os.path.join(dirpath, fn)
+            rel = os.path.normpath(os.path.join(rel_dir, fn))
+            ext = os.path.splitext(fn)[1].lower()
+            if ext in PKG_FORBID_EXT:
+                junk_files.append(rel)
+            try:
+                if os.path.getsize(p) > PKG_MAX_FILE and ext not in (".jpg", ".png", ".ico", ".webp", ".gif"):
+                    big_files.append(f"{rel} ({os.path.getsize(p) / 1048576:.1f}MB)")
+            except OSError:
+                pass
+    warn(not junk_dirs, "无本地运行时目录残留",
+         "存在本地运行时目录（打包时必须排除，保留在本地不影响使用）：" + "、".join(junk_dirs))
+    chk(not junk_files, "无应排除文件（.zip/.ndjson/.pyc 等）",
+        "存在不应打包的文件：" + "、".join(junk_files[:8]) + ("…" if len(junk_files) > 8 else ""))
+    chk(not big_files, "无超大文本文件",
+        "存在超大文本文件（市场包体积有限制，且多为本地数据）：" + "、".join(big_files))
+
+    # 4) 开发机痕迹 / 凭据残留（逐文本文件扫）
+    home = os.path.expanduser("~")
+    leaks = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in PKG_FORBID_DIRS]
+        for fn in filenames:
+            if os.path.splitext(fn)[1].lower() not in PKG_SCAN_EXT:
+                continue
+            p = os.path.join(dirpath, fn)
+            try:
+                if os.path.getsize(p) > 512 * 1024:
+                    continue
+                text = open(p, encoding="utf-8", errors="replace").read()
+            except OSError:
+                continue
+            rel = os.path.relpath(p, root)
+            for i, ln in enumerate(text.splitlines(), 1):
+                if home and home in ln and os.path.basename(home):
+                    leaks.append(f"{rel}:{i} 含本机用户目录 {home}")
+                elif PKG_DEV_PATH_RE.search(ln):
+                    leaks.append(f"{rel}:{i} 含开发机绝对路径：{ln.strip()[:80]}")
+                elif PKG_JWT_RE.search(ln):
+                    leaks.append(f"{rel}:{i} 疑似硬编码 JWT/令牌")
+    chk(not leaks, "未发现开发机路径或硬编码凭据",
+        "发现开发机痕迹/凭据残留：\n     " + "\n     ".join(leaks[:8])
+        + ("\n     …" if len(leaks) > 8 else ""))
+
+    # 5) SKILL.md frontmatter 完整性（市场展示与检索依赖它）
+    sk = os.path.join(root, "SKILL.md")
+    if os.path.isfile(sk):
+        head = open(sk, encoding="utf-8", errors="replace").read()
+        fm = {}
+        if head.lstrip().startswith("---"):
+            body = head.lstrip()[3:].split("\n---", 1)[0]
+            for ln in body.splitlines():
+                if ":" in ln and not ln.startswith(" "):
+                    k, _, v = ln.partition(":")
+                    fm[k.strip()] = v.strip()
+        chk(bool(fm.get("name")), "frontmatter 含 name", "SKILL.md frontmatter 缺 name")
+        chk(len(fm.get("description", "")) >= 30,
+            "frontmatter 含充实的 description",
+            "SKILL.md description 过短（市场检索主要靠它，建议 ≥30 字）")
+        missing = [k for k in ("display_name", "description_zh", "description_en", "category")
+                   if not fm.get(k)]
+        warn(not missing, "frontmatter 展示字段齐备",
+             "frontmatter 缺展示字段（上架信息为空/需后台补填）：" + "、".join(missing))
+    return lines, problems[0]
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -1234,13 +1654,23 @@ def main():
     ap.add_argument("--radar", metavar="OUT.svg", help="生成 top 候选六维玫瑰风向图 SVG")
     ap.add_argument("--check-name", metavar="NAME",
                     help="发布前名称占用自检：对候选技能名做四源精确+近似匹配，命中占用时退出码 2（可配合 --live 实时复核）")
+    ap.add_argument("--check-package", action="store_true",
+                    help="发布前打包自检：绝对路径/cookie/uid 残留、应排除目录、开发机路径与凭据泄露、frontmatter（有问题退出码 2）")
     args = ap.parse_args()
 
     cfg = load_config()
 
+    if args.check_package:
+        lines, n = check_package()
+        print("\n".join(lines))
+        print("\n结论：" + ("✅ 通过，可以打包" if n == 0 else f"❌ 发现 {n} 项问题，修正后再打包"))
+        sys.exit(0 if n == 0 else 2)
+
     if args.check_name:
         srcs = list(cfg["sources"].keys()) if args.sources == "all" else args.sources.split(",")
         lines, taken = check_name(args.check_name, cfg, srcs)
+        uncovered = sum(1 for l in lines if "数据缺失" in l)
+        live_lines = []
         if args.live:
             live_lines = check_name_live(args.check_name, cfg)
             if live_lines:
@@ -1251,8 +1681,23 @@ def main():
                     if "❌" in l:
                         taken = True
         print("\n".join(lines))
-        print("\n结论：" + ("❌ 名称已被占用，必须换名后重新自检" if taken else "✅ 全部数据源未发现占用，可以使用"))
-        sys.exit(2 if taken else 0)
+        if taken:
+            print("\n结论：❌ 名称已被占用，必须换名后重新自检")
+            sys.exit(2)
+        # 实时复核能覆盖官方源（keyword 子串匹配，精确同名必命中），
+        # 因此 --live 成功时无索引也不必判"自检不完整"
+        official_live_skipped = any("官方技能·实时] 跳过" in l for l in live_lines)
+        if uncovered and (not args.live or official_live_skipped):
+            # 无索引时不能凭"没查到"就放行：官方源未被覆盖，重名照样会被审核拒
+            print(f"\n结论：⚠ 自检不完整——{uncovered} 个数据源缺本地索引，官方源占用情况未知。"
+                  "\n请先运行 scripts/pull_snapshot.py 建索引后重跑，或加 --live 实时复核官方源"
+                  "（退出码 3 用于打包卡点）")
+            sys.exit(3)
+        if uncovered:
+            print("\n结论：✅ 本地索引缺失的源已由 --live 实时复核覆盖，未发现占用，可以使用")
+            sys.exit(0)
+        print("\n结论：✅ 全部数据源未发现占用，可以使用")
+        sys.exit(0)
 
     if args.stats:
         print(show_stats(cfg))
@@ -1279,6 +1724,12 @@ def main():
     cfg = load_config()
     srcs = list(cfg["sources"].keys()) if args.sources == "all" else args.sources.split(",")
     results = search(args.query, cfg, srcs, args.top)
+    # 新装 / 换电脑没有本地索引：离线源全军覆没时自动转实时检索，避免用户端着一片空白无从下手
+    errs = [str((results.get(s) or {}).get("error", "")) for s in srcs if s in results]
+    if not args.live and errs and all(e.startswith("数据文件不存在") for e in errs):
+        args.live = True
+        print("[i] 未检测到本地索引（新装或换机后常见），已自动改用实时 API 检索。"
+              "需要全量离线检索请先运行 scripts/pull_snapshot.py", file=sys.stderr)
     if args.radar:
         pool = [c for src, res in results.items() for c in res.get("top", [])[:3] if "scores" in c]
         if pool:
@@ -1286,8 +1737,14 @@ def main():
             print(f"玫瑰图已生成: {args.radar}")
 
     if args.live:
-        results["_live_skillhub"] = {"label": "SkillHub(实时API)", "top": live_skillhub(args.query, args.top)}
-        results["_live_official_skills"] = {"label": "官方技能(实时API)", "top": live_official(args.query, cfg, "skills", args.top)}
+        # label 里必须写清覆盖范围：实时只取关键词命中的头部若干条，
+        # 与「全量 24 万条本地索引」完全不是一个量级，长得一样会让人误以为已全量覆盖。
+        kh = live_skillhub(args.query, args.top)
+        results["_live_skillhub"] = {
+            "label": f"SkillHub(实时API·仅关键词命中前 {len(kh)} 条，非全量)", "top": kh}
+        results["_live_official_skills"] = {
+            "label": f"官方技能(实时API·仅关键词命中前 {args.top} 条)", 
+            "top": live_official(args.query, cfg, "skills", args.top)}
     if args.json:
         print(json.dumps(results, ensure_ascii=False, indent=1))
     else:

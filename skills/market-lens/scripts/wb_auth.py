@@ -29,24 +29,30 @@ import time
 # ===========================================================================
 
 def _auth_candidates():
-    """按操作系统返回 WorkBuddy 登录态文件候选路径，依次探测。"""
+    """按操作系统返回 WorkBuddy 登录态文件候选路径，依次探测。
+
+    同时覆盖 CodeBuddy* 与 WorkBuddy* 两种安装目录命名：客户端在不同版本/发行渠道下
+    二者都用过，只探测单一命名会在换机或升级后"找不到登录态"（与 _at_rest_scan_roots
+    已同时覆盖两者保持对称）。
+    """
     home = os.path.expanduser("~")
     cands = []
     if sys.platform.startswith("win"):
         for env in ("LOCALAPPDATA", "APPDATA"):
             base = os.environ.get(env, "")
             if base:
-                cands.append(os.path.join(
-                    base, "CodeBuddyExtension", "Data", "Public",
-                    "auth", "workbuddy-desktop.info"))
+                for pkg in ("CodeBuddyExtension", "WorkBuddyExtension"):
+                    cands.append(os.path.join(
+                        base, pkg, "Data", "Public", "auth", "workbuddy-desktop.info"))
     elif sys.platform == "darwin":
-        cands.append(os.path.join(
-            home, "Library", "Application Support", "CodeBuddyExtension",
-            "Data", "Public", "auth", "workbuddy-desktop.info"))
+        for pkg in ("CodeBuddyExtension", "WorkBuddyExtension"):
+            cands.append(os.path.join(
+                home, "Library", "Application Support", pkg,
+                "Data", "Public", "auth", "workbuddy-desktop.info"))
     else:  # linux / 其他类 Unix
-        cands.append(os.path.join(
-            home, ".config", "CodeBuddyExtension", "Data", "Public",
-            "auth", "workbuddy-desktop.info"))
+        for pkg in ("CodeBuddyExtension", "WorkBuddyExtension"):
+            cands.append(os.path.join(
+                home, ".config", pkg, "Data", "Public", "auth", "workbuddy-desktop.info"))
     # 兜底：便携版 / 未知布局（与 ~/.workbuddy 同根）
     cands.append(os.path.join(
         home, ".workbuddy", "auth", "workbuddy-desktop.info"))

@@ -1,16 +1,18 @@
 ---
 name: market-lens
-display_name: 全市场技能侦察官
-display_name_en: Market Lens
-description: 全市场技能侦察官。输入一句话需求，自动在 WorkBuddy 官方运营市场（技能 43k/专家 32k/专家包 429）与 SkillHub 社区市场（217k）四大数据源中检索候选，BM25 排序 + 同义词扩展跨语言召回，六维打分（契合/质量/效果/热度/活跃/权威，--radar 生成玫瑰风向图），对候选做 10 项源码级深检（功能质量组/安全质量组，critical 熔断），对比推荐最优；用户确认后直接调用内置工具完成安装，一站式闭环。纯标准库零依赖，免配置（自动复用本机客户端登录态），检索/深检全程只读不影响市场数据。触发词：帮我找个技能/找专家/哪个技能最好/市场里有没有/推荐技能/对比技能/skill 选型/帮我装上。
-description_zh: 一句话需求，全市场（官方运营市场 + SkillHub）检索候选，六维评分与玫瑰风向图对比，源码级深检防货不对板与恶意包，推荐最优技能并可在确认后一键安装。
-description_en: "Search the whole WorkBuddy skill ecosystem (official market + SkillHub), rank candidates with BM25 and six-dimension scoring, deep-inspect source code for quality and safety, recommend the best skill, and install it on user confirmation."
+display_name: 技能搜索引擎
+display_name_en: Skill Search Engine
+description: 技能搜索引擎。用户说"帮我找个能 X 的技能/有没有能做 X 的 skill/该装哪个技能/哪个最好用/这几款帮我对比一下"时触发：在 WorkBuddy 官方运营市场（技能 7.6 万/专家 4.2 万/专家包 429）与 SkillHub 社区市场（24 万）四大数据源做 BM25 全量检索（IDF 加权 + 同义词扩展跨语言召回）；候选按契合、质量、效果、热度、活跃、权威六个维度打分排序，--radar 可生成玫瑰风向图直观对比；决赛圈候选再做 10 项源码级深检（硬编码密钥、提示注入、字符隐写、危险脚本，critical 熔断），输出对比表与最优推荐；用户确认后直接调用内置工具安装。纯标准库零依赖，免配置（自动复用本机客户端登录态），检索与深检全程只读不影响市场数据。触发词：帮我找个技能/有没有能做X的技能/该装什么技能/哪个技能最好/推荐个技能/技能对比/技能评分/技能搜索/skill 选型/帮我装上/找个专家。
+description_zh: 说一句需求，在官方市场 7.6 万 + SkillHub 社区 24 万技能里全量检索；候选按契合、质量、效果、热度、活跃、权威六维打分排序，头部再做 10 项源码级安全体检（硬编码密钥、提示注入、危险脚本），输出对比表并给出最优推荐，确认后直接帮你装好。
+description_en: "Say what you need in one sentence, and search all 76k official plus 240k SkillHub community skills, rank them with six-dimension scoring, deep-inspect source code for safety and quality, recommend the best match, and install it once you confirm."
+examples_zh: ["帮我找个能把 PDF 转成 Markdown 的技能", "有没有能做发票识别报销的 skill？对比一下哪个最好", "我想做小红书图文，该装哪些技能？帮我一并装上"]
+examples_en: ["Find me a skill that converts PDF to Markdown", "Any skill for invoice recognition and reimbursement? Compare the top ones", "I want to make Xiaohongshu image posts. Which skills should I install?"]
 category: productivity-tools
-version: 1.2.0
+version: 1.4.0
 author: 十七°
 ---
 
-# market-lens —— 全市场技能侦察官
+# market-lens —— 技能搜索引擎
 
 目标：用户只需说出需求，你负责在全市场找出最合适的技能/专家，并给出有依据的对比评估结论。
 
@@ -18,19 +20,28 @@ author: 十七°
 
 | 源 | 规模 | 特点 |
 |---|---|---|
-| 官方运营市场·技能 | 43,239 | 含 use_count/install_count 热度、分类、更新时间 |
-| 官方运营市场·专家 | 32,790 | agent 型专家，含描述、来源权威度 |
+| 官方运营市场·技能 | 约 7.6 万 | 含 use_count/install_count 热度、分类、更新时间 |
+| 官方运营市场·专家 | 约 4.2 万 | agent 型专家，含描述、来源权威度 |
 | 官方专家包(内置) | 429 | 腾讯官方出品，免登录 COS 源 |
-| SkillHub 社区 | 217,137 | 下载量/stars，社区生态 |
+| SkillHub 社区 | 约 24.4 万 | 下载量/stars，社区生态 |
+
+> 数字为 2026-11-28 实测源端 total，市场每日增长。**官方源与 SkillHub 是两个独立数据源**：
+> 官方源（技能 7.6 万 / 专家 4.2 万）与 SkillHub（24.4 万）内容不重叠，只建官方索引时
+> 社区技能在检索和名称自检里都是盲区——这是"SkillHub 里的技能看不到"的唯一原因。
 
 ## 工作流程
 
 ### 第 0 步：可选，构建本地全量索引（一次性，几分钟）
 脚本命令均在本技能根目录执行（`{SKILL_DIR}` 即本 SKILL.md 所在目录，运行时按实际安装位置解析）：
 ```bash
-python "{SKILL_DIR}/scripts/pull_snapshot.py"          # 官方两源+专家包（推荐）
-python "{SKILL_DIR}/scripts/pull_snapshot.py" all      # 含 SkillHub 全量（约 30-60 分钟）
+python "{SKILL_DIR}/scripts/pull_snapshot.py"                # 官方两源+专家包（约 2-3 分钟）
+python "{SKILL_DIR}/scripts/pull_snapshot.py" skillhub       # 再加 SkillHub 下载量 Top 5 万（约 5 分钟）
+python "{SKILL_DIR}/scripts/pull_snapshot.py" skillhub-all   # SkillHub 全量 24 万（约 15-20 分钟）
+python "{SKILL_DIR}/scripts/pull_snapshot.py" all            # 官方三源 + skillhub（Top 5 万）
 ```
+- **默认命令不含 SkillHub**：只跑默认那条，社区市场 24 万条就是盲区，检索与名称自检都会漏。
+  需要覆盖社区市场就显式加 `skillhub`（Top 5 万，覆盖实际在用的绝大多数技能）或 `skillhub-all`（长尾全量）
+- SkillHub 有 **QPS 限流**（超了返回 `code=429`），脚本用 4 并发 + 指数退避 + 失败页两轮补偿；不要自己调高并发
 - 官方源需登录态（零配置自动解密客户端登录态；或 config.json 配 cookie；或环境变量）
 - 未建快照时直接用 `--live` 实时搜索也能完成整个流程，只是搜索范围限于关键词命中而非全量扫描
 
@@ -44,6 +55,7 @@ python "{SKILL_DIR}/scripts/pull_snapshot.py" all      # 含 SkillHub 全量（�
 python "{SKILL_DIR}/scripts/market_search.py" "查询词" --top 8
 ```
 - `--json` 输出结构化结果；`--sources official_skills,skillhub` 可指定源
+- **无本地索引时自动降级**：`data/` 为空（新装或换电脑）会自检并自动转实时 API 检索，stderr 提示一行"[i] 未检测到本地索引…"，不用你手动加 `--live`
 - 返回四源 Top-N 及**六维分数（综合分 = 契合 0.35 + 质量 0.20 + 效果 0.10 + 热度 0.15 + 活跃 0.10 + 权威 0.10）**；质量分在检索层是"交付认真度"代理（描述充实度/命名/分类/版本），**功能是否真实实现以决赛圈源码深检为准**
 - `--radar out.svg` 生成 top 候选六维玫瑰风向图（各源 top3 合并最多 6 个候选叠加，纯 SVG 零依赖），供对比参考
 - 检索内核为 **BM25 排序**（IDF 加权 + 长度归一化，方法论参考 rank_bm25/bm25s，独立实现零依赖）：高权字段 title×0.5 / name×0.2 / desc×0.3，各字段按最大值归一后合成契合分——高频泛词（工具/文档）不再淹没特征词
@@ -59,7 +71,9 @@ python ".../market_search.py" "查询词" --top 8 --live
 ```
 - **关键词匹配特性**：官方 API 的 keyword 是**连续子串匹配**，多词长查询会漏（"Excel 数据清洗去重"→0，"数据清洗"→100）。live 前把查询拆成 1~2 个核心短词分别跑
 - live 偶发网络抖动失败属正常（Clash 代理），重跑一次即可；失败不影响离线结果
-- live 认证三级（自动降级）：① **零配置**——`scripts/wb_auth.py` 自包含模块自动发现并解密本机 WorkBuddy 客户端登录态（AES-256-GCM 信封，兼容 5.6.2+；Windows/macOS/Linux 全平台路径 + 多级密钥定位：环境变量 → 密钥文件 → DPAPI → 运行中客户端进程内存扫描；**只读不写、不打印完整凭证、包内无任何硬编码凭证**，无外部技能依赖）→ Bearer 调门户 API（已实测技能/专家接口均接受，30 天有效）；② cookie 兜底（`config.json` 的 auth.cookie_file，7 天过期）；③ 环境变量 `WORKBUDDY_BEARER_TOKEN` 显式指定。401 时提示：重新登录客户端后重试，或 F12 Copy as cURL 更新 cookie 文件
+- live 认证三级（自动降级）：① **零配置**——由技能包内**自包含**的 `scripts/wb_auth.py` 解密本机 WorkBuddy 客户端登录态（`%LOCALAPPDATA%\CodeBuddyExtension` **或** `WorkBuddyExtension` `\Data\Public\auth\workbuddy-desktop.info` 的 accessToken，5.6.2+ 为 AES-256-GCM 信封；密钥多级定位：`WORKBUDDY_ATREST_KEY` → 密钥文件 → DPAPI blob → **运行中客户端进程内存**）→ Bearer 调门户 API（已实测技能/专家接口均接受，30 天有效）。**不依赖任何其它技能**，只需客户端**正在运行且已登录**（密钥只驻留其进程内存，关掉客户端就解不开）② cookie 兜底（`config.json` 的 auth.cookie_file，或默认位置 `~/.workbuddy/market-lens-cookie.txt`，7 天过期）③ 环境变量 `WORKBUDDY_BEARER_TOKEN` 显式指定。401 时提示：重新登录客户端后重试，或 F12 Copy as cURL 更新 cookie 文件
+  - **失败会给出诊断**：凭据全不可用时，报错文案会带具体原因（如"客户端进程内未找到 atRestSecretKey"）与三条可操作解决路径，不再静默返回"不可用"
+  - **新装/换电脑没有 `data/` 索引属正常**：检索会自动转 `--live` 实时 API；`--inspect` 会自动按 skill_id 实时反查 `download_url`，无需先建索引也能跑通完整流程（建索引只是让检索范围从"关键词命中"扩到"全量扫描"）
 
 ### 第 4 步：语义复评（必须做，不能只看分数）
 对每源 Top 3~5 逐条读描述，进行 AI 判断：
@@ -80,6 +94,7 @@ python ".../market_search.py" --inspect tencent-adm/tencent-docs
 python ".../market_search.py" --inspect skill_a,skill_b,skill_c
 ```
 zip 缓存在技能根目录 `cache/`（相对 SKILL_DIR 解析），二次深检秒出；数据新鲜度自查：`python ".../market_search.py" --stats`（快照超 7 天会警告）。
+**无本地索引也能深检**：skill_id 不在快照中时，会自动调实时接口按 id 反查 `download_url` 再下载分析（新装/换电脑时不会卡在"skill_id 不在本地快照中"）。zip 内文件名若因打包端编码产生 cp437 乱码，会自动按 UTF-8/GBK 还原，避免 SKILL.md 识别与安全检查失效。
 **读透源码再评价**：深检报告给的是结构化信号，你必须基于其中的文件清单和 SKILL.md 长度判断「这个技能真的能做用户要的事吗」，不能只把分数搬进对比表。
 
 ### 第 6 步：输出对比结论
@@ -111,8 +126,23 @@ zip 缓存在技能根目录 `cache/`（相对 SKILL_DIR 解析），二次深�
 python "{SKILL_DIR}/scripts/market_search.py" --check-name "候选英文名"
 ```
 - 四源精确匹配（归一化：大小写/连字符/下划线/空格视为同名）+ 相近名称提示；任一源命中占用则**退出码 2**，可直接用于打包脚本卡点
-- 数据文件缺失的源会明确警告"未被本次自检覆盖"，不要忽略；对刚上架的新名字可加 `--live` 实时复核
+- 数据缺失的源不再给"✅ 放行"：只要有一个源没被覆盖，结论降级为 ⚠ 并返回**退出码 3**（打包卡点用 2/3 任一非零拦截），先建索引再重查；对刚上架的新名字可加 `--live` 实时复核
 - 结论为 ✅ 才允许打包上传；被占用就换名重查，不要带侥幸提交
+
+### 附：发布前打包自检（必做，踩过坑）
+
+名称没问题不代表包没问题。源码里只要残留**作者本机的绝对路径、cookie 文件路径、自己的 uid、cache/data 目录**，打出来的包在别人机器上就是"全源失效"或凭据泄露：
+```bash
+python "{SKILL_DIR}/scripts/market_search.py" --check-package
+```
+检查项（**有问题退出码 2**，可直接卡在打包脚本里）：
+- 必需文件齐全（SKILL.md / config.json / scripts 三个 py）
+- `config.json` 各源 `path` 必须是相对 `data/` 路径；`auth.cookie_file`、`auth.user_id` 必须为空（否则会打包作者的本机路径与身份）
+- 目录里不得有 `cache/`、`data/`、`__pycache__/` 与 `.zip/.ndjson/.pyc` 等本地产物
+- 逐文本文件扫：本机用户目录、盘符 + `workbuddy`/`Users`/`Trae`/`zcode` 形式的开发机路径、硬编码 JWT/令牌
+- SKILL.md frontmatter：`name`/`description` 必备，`display_name`/`description_zh/en`/`category` 缺失仅告警（上架信息需后台补填）
+
+**打包正确姿势**：只打 `SKILL.md`、`config.json`、`README.md`、`LICENSE`、`THIRDPARTY-NOTICES.md`、`scripts/*.py`（`wb_auth.py` 必须在）、图标；**排除** `cache/`、`data/`、`__pycache__/`、`_live*.txt` 之类调试产物。
 
 ## 评估维度定义
 
@@ -131,8 +161,15 @@ python "{SKILL_DIR}/scripts/market_search.py" --check-name "候选英文名"
 
 ## 注意事项
 
-- 数据快照日 2026-11-05；官方市场每日上新约几十条，重要决策前用 `--live` 复核头部候选
+- 数据快照日 2026-11-28（技能 75.7k / 专家 42k / SkillHub 244k 实测）；市场每日上新，重要决策前用 `--live` 复核头部候选
+- **数据完整性要主动核对**：跑完 `pull_snapshot.py` 会打印「本地 N 条 / 源端 M 条」，`--stats` 也会标 ✅完整 / ⚠不完整。
+  官方专家源当前有 1 万条硬顶（第 101 页起返回空），本脚本按 reco_rank/use_count/created_at 三种排序轮转合并来突破；
+  若 `--stats` 显示不完整，检索与**名称自检**都会漏判，别拿它当全量结论
+- **重建索引不会倒退**：拉取按唯一 ID 合并写入而非覆盖，源端收紧上限时旧记录会保留
+- **换新电脑/首次安装的四个前提**（缺任一条都会"查不到市场技能"，且现在会给出对应诊断）：① 客户端**已登录且保持运行**（解密密钥只驻留其进程内存）；② Python 可用——`python` 不在 PATH 时改用 `py -3` 或 `python3`；③ 网络可达 `www.workbuddy.cn` 与 `api.skillhub.cn`，若设了失效的 `HTTPS_PROXY` 会自动直连重试一次；④ 用户名含中文不影响使用（请求体走 stdin、下载包走 stdout 由 Python 落盘，规避 curl 的 ANSI 路径解析）
+- 登录态目录同时探测 `CodeBuddyExtension` 与 `WorkBuddyExtension`（客户端迭代中两种命名都用过），只认前者会在新版客户端上"找不到登录态"
 - **全程只读设计**：检索走查询 API、深检走 CDN 签名直链下载 zip 到本地缓存分析，均不经过任何安装/计数接口，不影响市场上任何技能的 install_count 等数据；只有用户自己在客户端里手动安装才产生真实安装数据
 - 专家（expert）解决"怎么想"，技能（skill）解决"怎么做"——需求偏咨询判断推荐专家，偏产出交付推荐技能，可同时推荐
 - 连接器暂无全量索引（官方无 REST 接口），涉及连接器需求时告知用户去客户端「连接器」页签查看
-- 数据文件缺失时：运行 `python "<技能目录>/scripts/pull_snapshot.py"` 重建本地索引（认证同 live 三级自动降级；SkillHub 源免登录但全量较久，未拉取时该源自动跳过、不影响其余源）
+- 数据文件缺失时：运行 `python "{SKILL_DIR}/scripts/pull_snapshot.py"` 重建本地索引（认证同 live 三级自动降级）。**注意默认命令不含 SkillHub**，社区市场缺失时该源整段报"数据文件不存在"，不会静默跳过——看到这条提示就补跑 `pull_snapshot.py skillhub`
+- `--live` 的 SkillHub/官方段只取关键词命中的头部若干条，**不是全量扫描**，输出标题里会写明"仅关键词命中前 N 条"；做重名自检或全面选型时必须以本地全量索引为准
