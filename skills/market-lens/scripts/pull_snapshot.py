@@ -13,10 +13,8 @@
   python scripts/pull_snapshot.py official_skills  # 只重建指定源
   python scripts/pull_snapshot.py all              # 全部四源
 
-认证（官方源）：需用户自行提供令牌——环境变量 WORKBUDDY_BEARER_TOKEN，或把 cookie 存到
-~/.market-lens-cookie.txt（也可用 config.json 的 auth.cookie_file / 环境变量
-MARKET_LENS_COOKIE_FILE 指定路径）。SkillHub 与专家包全程免登录，无需任何凭据。
-本脚本不读取、不解析、不解密任何客户端凭据文件或进程内存。
+认证（官方源）：零配置自动解密本机客户端登录态；或 config.json 的 auth.cookie_file；
+或环境变量 WORKBUDDY_BEARER_TOKEN。SkillHub 与专家包全程免登录。
 """
 import json
 import math
@@ -47,7 +45,15 @@ def _headers(cfg):
         "x-request-id": uuid.uuid4().hex,
         "x-user-id": uid or auth.get("user_id") or "",
     }
-    cookie, _csrc = ms.read_cookie(auth)   # config.auth.cookie_file > 环境变量 > ~/.market-lens-cookie.txt
+    cookie = ""
+    cf = auth.get("cookie_file")
+    if cf and os.path.exists(cf):
+        try:
+            cookie = open(cf, encoding="utf-8").read().strip()
+        except Exception:
+            cookie = ""
+    if not cookie:
+        cookie, _csrc = ms.read_cookie(auth)   # 兼容默认位置 ~/.workbuddy/market-lens-cookie.txt
     if bearer:
         h["authorization"] = "Bearer " + bearer
     elif cookie:
@@ -294,11 +300,11 @@ def pull_official(cfg, kind):
     h, ok = _headers(cfg)
     if not ok:
         diag = (" 诊断：" + "；".join(ms._AUTH_DIAG) + "。") if ms._AUTH_DIAG else ""
-        print("[!] 官方源需要你自行提供访问令牌（本技能不读取、不解密任何客户端凭据）。二选一："
-              "① 设环境变量 WORKBUDDY_BEARER_TOKEN=<令牌>；"
-              "② 把浏览器访问 www.workbuddy.cn 时的 cookie 存到 ~/.market-lens-cookie.txt"
-              "（也可用 config.json 的 auth.cookie_file 或环境变量 MARKET_LENS_COOKIE_FILE 指定路径；"
-              "F12 → Copy as cURL 整段直接粘进去即可）。" + diag + " 本次跳过该源。")
+        print("[!] 官方源需要登录态：请先登录 WorkBuddy 客户端并**保持运行**后重试"
+              "（5.6.2+ 的解密密钥只驻留客户端进程内存，关掉客户端就解不开）；"
+              "或把浏览器 cookie 存到 ~/.workbuddy/market-lens-cookie.txt"
+              "（也可在 config.json 的 auth.cookie_file 指定，F12 → Copy as cURL）；"
+              "或设置环境变量 WORKBUDDY_BEARER_TOKEN。" + diag + " 本次跳过该源。")
         return
     if kind == "official_skills":
         def req(p):

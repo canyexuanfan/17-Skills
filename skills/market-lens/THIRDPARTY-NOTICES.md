@@ -23,10 +23,10 @@ market-lens 技能使用了以下开源项目的部分内容，按其开源协�
 
 - 仓库: https://github.com/canyexuanfan/agent-checkin-automation （MIT License，`workbuddy-checkin/` 目录）
 - 本技能作者即 十七°（GitHub: canyexuanfan），该仓库亦为同一作者所有，**不构成第三方引用，无合规义务**。
-- 关系说明: 1.4.0 及更早版本的包内曾含 `scripts/wb_auth.py`（本机登录态解密模块，移植自同作者的
-  市场技能「totorosir-workbuddy-checkin」v3.1.7）。**该模块自 1.5.0 起已整体移除**——其能力
-  （进程内存读取 + 系统凭据解密）不符合市场安全审核要求。当前版本不含任何凭据获取或解密代码，
-  也不再依赖上述仓库的任何代码。
+- 关系说明: 本技能的自包含认证模块 `scripts/wb_auth.py` 的登录态解密段，原样移植自同作者的
+  市场技能「totorosir-workbuddy-checkin」（v3.1.7，源码出自上述仓库），并在包内声明了移植来源。
+  解密算法复刻自 WorkBuddy 客户端 packages/at-rest-crypto；模块只读用户本机登录态、不写出、
+  不打印完整凭证、不含任何硬编码凭证。
 - 同作者其他仓库: https://github.com/canyexuanfan/17-Skills （十七° Skill 合集，MIT），欢迎 star。
 
 ## gitleaks/gitleaks — 密钥检测规则

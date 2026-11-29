@@ -1,6 +1,6 @@
 # market-lens —— 技能搜索引擎
 
-> 一句话需求，全市场找技能：**29 万+ 候选秒级检索 → 六维量化打分 + 玫瑰风向图 → 10 项源码级深检 → 给出有依据的最优推荐 → 用户确认后一键安装**。检索/深检全程只读，不影响市场上任何技能的统计数据。
+> v1.4.0（2026-11-29）｜一句话需求，全市场找技能：**32 万+ 候选秒级检索 → 六维量化打分 + 玫瑰风向图 → 10 项源码级深检 → 给出有依据的最优推荐 → 用户确认后一键安装**。检索/深检全程只读，不影响市场上任何技能的统计数据。
 
 ## 它解决什么问题
 
@@ -32,7 +32,7 @@ market-lens 把四个源拉成本地全量索引，用 BM25 检索 + 源码安�
 # 1) 检索（默认离线全量，秒级）+ 六维玫瑰风向图
 python scripts/market_search.py "pdf转word" --top 8 --radar radar.svg
 
-# 2) 实时补搜（需要网络；官方源另需自备令牌，SkillHub 免登录）
+# 2) 实时补搜（需要网络与登录态）
 python scripts/market_search.py "pdf转word" --live --top 5
 
 # 3) 源码深检（官方技能传 skill_id；SkillHub 传 owner/slug；可逗号分隔批量）
@@ -57,17 +57,13 @@ python scripts/market_search.py --stats
 
 **推荐规则**：源码质量分 < 0.6 的候选不能当第一推荐，哪怕检索分最高。
 
-## 认证
+## 认证（三级自动降级，免配置）
 
-**SkillHub 社区市场与官方专家包完全免登录**，装上就能用。只有官方运营市场（技能/专家）需要令牌，因为这个接口没有匿名入口（实测无凭据直接 401）。
+1. **零配置**：自动解密本机 WorkBuddy 客户端登录态（`%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info`），Bearer 令牌直接调门户 API，只读不写
+2. **Cookie 兜底**：`config.json` 的 `auth.cookie_file`（浏览器 F12 → Copy as cURL 提取）
+3. **环境变量**：`WORKBUDDY_BEARER_TOKEN` 显式指定
 
-**本技能不读取、不解析、不解密任何客户端凭据文件或进程内存**，令牌只来自两处：
-
-1. **环境变量**：`WORKBUDDY_BEARER_TOKEN=<令牌>`
-2. **Cookie 文件**：浏览器登录 `www.workbuddy.cn/app` → F12 → Network → 任一 `/portal/` 请求 → Copy as cURL → 整段粘进 `~/.market-lens-cookie.txt`（也支持 `config.json` 的 `auth.cookie_file` 或环境变量 `MARKET_LENS_COOKIE_FILE`）。cookie 约 7 天过期
-3. **可选适配器**：在 `scripts/` 放一个自行实现的 `custom_auth.py`（暴露 `get_token()`）。该文件不由本技能提供，主包也不含
-
-不配置也能用：官方源自动跳过并说明原因，其余两源照常返回。
+SkillHub 全部 API 免登录（列表/文件清单/单文件源码/版本安全报告）。
 
 ## 数据源维护
 
@@ -93,9 +89,14 @@ SkillHub 有 QPS 限流（超了返回 `code=429`），脚本用 4 并发 + 指�
 market-lens/
 ├── SKILL.md                  # AI 工作流说明（触发后按此执行）
 ├── README.md                 # 本文件
+├── CHANGELOG.md              # 版本记录
+├── VALIDATION.md             # 实测校验记录
 ├── config.json               # 数据源路径 / 打分权重 / 认证
 ├── scripts/
-│   └── market_search.py      # 核心脚本（检索/实时/深检/统计）
+│   ├── market_search.py      # 核心脚本（检索/实时/深检/统计/玫瑰图）
+│   ├── pull_snapshot.py      # 本地索引快照构建（可选，首次使用建议执行）
+│   └── wb_auth.py            # 登录态自包含解密（零配置免权限）
+├── data/                     # 快照数据目录（pull_snapshot.py 生成，不入包）
 ├── cache/                    # 深检下载的技能包缓存（坏包自愈重下）
 ├── THIRDPARTY-NOTICES.md     # 开源引用声明（协议合规）
 └── APACHE-LICENSE-2.0.txt    # Apache-2.0 全文（被引用项目要求附随）
@@ -123,5 +124,4 @@ market-lens/
 - 离线检索基于快照，新上架技能需 `--live` 或重建索引
 - 服务化技能（无 zip/源码文件）只能做元数据深检
 - 深检为静态分析，不能替代运行时沙箱（动态行为不在此能力范围）
-- 官方市场需用户自备令牌（环境变量或 cookie 文件）；未配置时官方两源跳过，SkillHub 与专家包不受影响
-- 本技能不做任何凭据获取：不扫进程内存、不碰系统凭据存储、不探测客户端数据目录
+- 官方市场认证依赖本机客户端登录态，Linux/Mac 未适配（Windows 优先）

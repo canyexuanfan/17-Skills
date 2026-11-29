@@ -29,7 +29,7 @@
     "cookie_file": "",
     "user_id": "",
     "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36 Edg/156.0.0.0",
-    "note": "认证说明：本技能不读取、不解析、不解密任何客户端凭据文件或进程内存。官方市场（技能/专家）需要用户自行提供令牌，二选一：① 环境变量 WORKBUDDY_BEARER_TOKEN；② cookie 文件——把浏览器访问 www.workbuddy.cn 时的 cookie 存到 ~/.market-lens-cookie.txt（或由 auth.cookie_file / 环境变量 MARKET_LENS_COOKIE_FILE 指定路径），文件内可粘 `cookie: ...` 整行或 F12 → Copy as cURL 整段。SkillHub 与专家包无需任何凭据。user_id 留空即可。APISIX 校验完整浏览器 UA，简写 UA 会 401。发布前务必保持 cookie_file/user_id 为空且 path 为相对路径"
+    "note": "认证三级自动降级：①零配置——脚本自动解密本机客户端登录态(scripts/wb_auth.py 自包含，accessToken Bearer，只读；客户端须运行中，密钥只驻留进程内存)；②cookie 兜底——auth.cookie_file 指向的文件，或默认位置 ~/.workbuddy/market-lens-cookie.txt（F12 Copy as cURL 更新，7 天过期）；③环境变量 WORKBUDDY_BEARER_TOKEN 显式指定。user_id 留空则自动取登录态 account.uid。APISIX 校验完整浏览器 UA，简写 UA 会 401。发布前务必保持 cookie_file/user_id 为空且 path 为相对路径"
   },
   "weights": {"relevance": 0.35, "quality": 0.20, "adoption": 0.10, "popularity": 0.15, "freshness": 0.10, "authority": 0.10}
 }
