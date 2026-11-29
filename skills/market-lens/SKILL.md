@@ -142,7 +142,7 @@ python "{SKILL_DIR}/scripts/market_search.py" --check-package
 - 逐文本文件扫：本机用户目录、盘符 + `workbuddy`/`Users`/`Trae`/`zcode` 形式的开发机路径、硬编码 JWT/令牌
 - SKILL.md frontmatter：`name`/`description` 必备，`display_name`/`description_zh/en`/`category` 缺失仅告警（上架信息需后台补填）
 
-**打包正确姿势**：**逐个列出**要打的文件——`SKILL.md`、`config.json`、`README.md`、`LICENSE`、`THIRDPARTY-NOTICES.md`、`scripts/market_search.py`、`scripts/pull_snapshot.py`、图标；**排除** `cache/`、`data/`、`__pycache__/`、`_live*.txt` 等调试产物。**绝不要用 `scripts/*.py` 通配**：那会把本机私用认证模块（`wb_auth.py`、`custom_auth.py`）一起打进包，市场安全审核会判「涉及获取解密」直接驳回（1.4.0 就栽在这里）。`--check-package` 已把该特征固化为检查项。
+**打包正确姿势**：**逐个列出**要打的文件——`SKILL.md`、`config.json`、`README.md`、`LICENSE`、`THIRDPARTY-NOTICES.md`、`scripts/market_search.py`、`scripts/pull_snapshot.py`、图标；**排除** `cache/`、`data/`、`__pycache__/`、`_live*.txt` 等调试产物。**绝不要用 `scripts/*.py` 通配**：那会把本机私用的认证模块一起打进包，市场安全审核会判「涉及获取解密」直接驳回。`--check-package` 已把该特征固化为检查项，命中即报错。
 
 ## 评估维度定义
 
