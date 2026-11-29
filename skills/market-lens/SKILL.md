@@ -2,13 +2,13 @@
 name: market-lens
 display_name: 技能搜索引擎
 display_name_en: Skill Search Engine
-description: 技能搜索引擎。用户说"帮我找个能 X 的技能/有没有能做 X 的 skill/该装哪个技能/哪个最好用/这几款帮我对比一下"时触发：在 WorkBuddy 官方运营市场（技能 7.6 万/专家 4.2 万/专家包 429）与 SkillHub 社区市场（24 万）四大数据源做 BM25 全量检索（IDF 加权 + 同义词扩展跨语言召回）；候选按契合、质量、效果、热度、活跃、权威六个维度打分排序，--radar 可生成玫瑰风向图直观对比；决赛圈候选再做 10 项源码级深检（硬编码密钥、提示注入、字符隐写、危险脚本，critical 熔断），输出对比表与最优推荐；用户确认后直接调用内置工具安装。纯标准库零依赖，免配置（自动复用本机客户端登录态），检索与深检全程只读不影响市场数据。触发词：帮我找个技能/有没有能做X的技能/该装什么技能/哪个技能最好/推荐个技能/技能对比/技能评分/技能搜索/skill 选型/帮我装上/找个专家。
-description_zh: 说一句需求，在官方市场 7.6 万 + SkillHub 社区 24 万技能里全量检索；候选按契合、质量、效果、热度、活跃、权威六维打分排序，头部再做 10 项源码级安全体检（硬编码密钥、提示注入、危险脚本），输出对比表并给出最优推荐，确认后直接帮你装好。
-description_en: "Say what you need in one sentence, and search all 76k official plus 240k SkillHub community skills, rank them with six-dimension scoring, deep-inspect source code for safety and quality, recommend the best match, and install it once you confirm."
+description: 技能搜索引擎。用户说"帮我找个能 X 的技能/有没有能做 X 的 skill/该装哪个技能/哪个最好用/这几款帮我对比一下"时触发：在 WorkBuddy 官方运营市场（技能 7.6 万/专家 4.2 万/专家包 429）与 SkillHub 社区市场（24 万）四大数据源做 BM25 全量检索（IDF 加权 + 同义词扩展跨语言召回）；候选按契合、质量、效果、热度、活跃、权威六个维度打分排序，--radar 可生成玫瑰风向图直观对比；决赛圈候选再做 10 项源码级深检（硬编码密钥、提示注入、字符隐写、危险脚本，critical 熔断），输出对比表与最优推荐；用户确认后直接调用内置工具安装。纯标准库零依赖；SkillHub 与官方专家包免登录即可用，官方市场需用户自备令牌（本技能不读取、不解析、不解密任何客户端凭据文件或进程内存）；检索与深检全程只读，不影响市场数据。触发词：帮我找个技能/有没有能做X的技能/该装什么技能/哪个技能最好/推荐个技能/技能对比/技能评分/技能搜索/skill 选型/帮我装上/找个专家。
+description_zh: 说一句需求，在官方市场 7.6 万 + SkillHub 社区 24 万技能里全量检索；候选按契合、质量、效果、热度、活跃、权威六维打分排序，头部再做 10 项源码级安全体检（硬编码密钥、提示注入、危险脚本），输出对比表并给出最优推荐，确认后直接帮你装好。SkillHub 与专家包免登录可用。
+description_en: "Say what you need in one sentence, and search all 76k official plus 240k SkillHub community skills, rank them with six-dimension scoring, deep-inspect source code for safety and quality, recommend the best match, and install it once you confirm. SkillHub and the official expert bundle work without any login; the official marketplace needs a token you supply yourself — this skill never reads, parses or decrypts any client credential file or process memory."
 examples_zh: ["帮我找个能把 PDF 转成 Markdown 的技能", "有没有能做发票识别报销的 skill？对比一下哪个最好", "我想做小红书图文，该装哪些技能？帮我一并装上"]
 examples_en: ["Find me a skill that converts PDF to Markdown", "Any skill for invoice recognition and reimbursement? Compare the top ones", "I want to make Xiaohongshu image posts. Which skills should I install?"]
 category: productivity-tools
-version: 1.4.0
+version: 1.5.0
 author: 十七°
 ---
 
@@ -42,7 +42,7 @@ python "{SKILL_DIR}/scripts/pull_snapshot.py" all            # 官方三源 + sk
 - **默认命令不含 SkillHub**：只跑默认那条，社区市场 24 万条就是盲区，检索与名称自检都会漏。
   需要覆盖社区市场就显式加 `skillhub`（Top 5 万，覆盖实际在用的绝大多数技能）或 `skillhub-all`（长尾全量）
 - SkillHub 有 **QPS 限流**（超了返回 `code=429`），脚本用 4 并发 + 指数退避 + 失败页两轮补偿；不要自己调高并发
-- 官方源需登录态（零配置自动解密客户端登录态；或 config.json 配 cookie；或环境变量）
+- 认证：SkillHub 与官方专家包**免登录**；官方市场（技能/专家两源）需用户自备令牌——环境变量 `WORKBUDDY_BEARER_TOKEN`，或把 cookie 存到 `~/.market-lens-cookie.txt`（详见下文「官方市场的凭据怎么来」）
 - 未建快照时直接用 `--live` 实时搜索也能完成整个流程，只是搜索范围限于关键词命中而非全量扫描
 
 ### 第 1 步：解析需求
@@ -71,8 +71,8 @@ python ".../market_search.py" "查询词" --top 8 --live
 ```
 - **关键词匹配特性**：官方 API 的 keyword 是**连续子串匹配**，多词长查询会漏（"Excel 数据清洗去重"→0，"数据清洗"→100）。live 前把查询拆成 1~2 个核心短词分别跑
 - live 偶发网络抖动失败属正常（Clash 代理），重跑一次即可；失败不影响离线结果
-- live 认证三级（自动降级）：① **零配置**——由技能包内**自包含**的 `scripts/wb_auth.py` 解密本机 WorkBuddy 客户端登录态（`%LOCALAPPDATA%\CodeBuddyExtension` **或** `WorkBuddyExtension` `\Data\Public\auth\workbuddy-desktop.info` 的 accessToken，5.6.2+ 为 AES-256-GCM 信封；密钥多级定位：`WORKBUDDY_ATREST_KEY` → 密钥文件 → DPAPI blob → **运行中客户端进程内存**）→ Bearer 调门户 API（已实测技能/专家接口均接受，30 天有效）。**不依赖任何其它技能**，只需客户端**正在运行且已登录**（密钥只驻留其进程内存，关掉客户端就解不开）② cookie 兜底（`config.json` 的 auth.cookie_file，或默认位置 `~/.workbuddy/market-lens-cookie.txt`，7 天过期）③ 环境变量 `WORKBUDDY_BEARER_TOKEN` 显式指定。401 时提示：重新登录客户端后重试，或 F12 Copy as cURL 更新 cookie 文件
-  - **失败会给出诊断**：凭据全不可用时，报错文案会带具体原因（如"客户端进程内未找到 atRestSecretKey"）与三条可操作解决路径，不再静默返回"不可用"
+- live 认证：SkillHub 与专家包免登录直接可用；官方市场需用户自备令牌，两条通道——① 环境变量 `WORKBUDDY_BEARER_TOKEN`；② cookie 文件（`~/.market-lens-cookie.txt`，或 `config.json` 的 auth.cookie_file / 环境变量 `MARKET_LENS_COOKIE_FILE` 指定的路径；文件内可粘 `cookie: ...` 整行或 F12 → Copy as cURL 整段）。cookie 约 7 天过期，401 时按同样方法重新粘一次即可
+  - **失败会给出诊断**：官方源令牌缺失或失效时，报错文案会说明具体原因与两条可操作解决路径，不会静默返回空结果；此时官方源跳过，SkillHub 与专家包照常返回
   - **新装/换电脑没有 `data/` 索引属正常**：检索会自动转 `--live` 实时 API；`--inspect` 会自动按 skill_id 实时反查 `download_url`，无需先建索引也能跑通完整流程（建索引只是让检索范围从"关键词命中"扩到"全量扫描"）
 
 ### 第 4 步：语义复评（必须做，不能只看分数）
@@ -142,7 +142,7 @@ python "{SKILL_DIR}/scripts/market_search.py" --check-package
 - 逐文本文件扫：本机用户目录、盘符 + `workbuddy`/`Users`/`Trae`/`zcode` 形式的开发机路径、硬编码 JWT/令牌
 - SKILL.md frontmatter：`name`/`description` 必备，`display_name`/`description_zh/en`/`category` 缺失仅告警（上架信息需后台补填）
 
-**打包正确姿势**：只打 `SKILL.md`、`config.json`、`README.md`、`LICENSE`、`THIRDPARTY-NOTICES.md`、`scripts/*.py`（`wb_auth.py` 必须在）、图标；**排除** `cache/`、`data/`、`__pycache__/`、`_live*.txt` 之类调试产物。
+**打包正确姿势**：**逐个列出**要打的文件——`SKILL.md`、`config.json`、`README.md`、`LICENSE`、`THIRDPARTY-NOTICES.md`、`scripts/market_search.py`、`scripts/pull_snapshot.py`、图标；**排除** `cache/`、`data/`、`__pycache__/`、`_live*.txt` 等调试产物。**绝不要用 `scripts/*.py` 通配**：那会把本机私用认证模块（`wb_auth.py`、`custom_auth.py`）一起打进包，市场安全审核会判「涉及获取解密」直接驳回（1.4.0 就栽在这里）。`--check-package` 已把该特征固化为检查项。
 
 ## 评估维度定义
 
@@ -159,6 +159,34 @@ python "{SKILL_DIR}/scripts/market_search.py" --check-package
 
 检索结果末尾自带「⚡ 跨源速览」：按质量×契合合成排序四源 Top 候选；热度分各源内归一化，不可跨源横比，跨源对比时以此速览榜为起点再做 AI 复评。
 
+## 官方市场的凭据怎么来
+
+SkillHub 社区市场（24 万）与官方专家包（429）**完全免登录**，装上就能用。
+只有官方运营市场（技能 7.6 万 / 专家 4.2 万）需要令牌——该接口没有匿名入口（实测无凭据直接返回 401）。
+
+三条路，任选其一：
+
+1. **环境变量**（最省事）：`WORKBUDDY_BEARER_TOKEN=<你的令牌>`
+2. **cookie 文件**：浏览器打开 `www.workbuddy.cn/app` 登录 → F12 → Network → 刷新 → 任一 `/portal/` 请求
+   → 右键 Copy as cURL → 整段粘进 `~/.market-lens-cookie.txt`（脚本会自动从 cURL 里抽出 cookie）。
+   也可用 `config.json` 的 `auth.cookie_file` 或环境变量 `MARKET_LENS_COOKIE_FILE` 指定别的路径。
+   cookie 约 7 天过期，过期后重粘一次
+3. **自定义适配器**：在 `scripts/` 下放一个 `custom_auth.py`，实现 `get_token()` 返回令牌。
+   该文件不由本技能提供，主包也不包含它
+
+**不配置也能用**：官方源会自动跳过并在结果里说明原因，SkillHub 与专家包照常返回。
+
+## 权限边界
+
+本技能**不读取、不解析、不解密**任何 WorkBuddy 客户端的登录态文件、系统凭据存储或进程内存。
+访问官方市场所需的令牌，全部来自用户主动设置的环境变量，或用户自己创建并指示的文件。
+
+- 不访问 `%LOCALAPPDATA%`、`~/Library/Application Support`、`~/.config` 下任何客户端数据目录
+- 不做进程内存读取、不做系统凭据解密、不含任何加密算法实现
+- 只读两个位置：环境变量，以及用户自己指定的 cookie 文件
+- 全程只读市场查询接口，不产生安装计数，不修改市场数据
+- `--check-package` 内置「凭据获取类代码特征」扫描（进程内存/凭据解密/登录态文件等），命中即报错，防止误打包
+
 ## 注意事项
 
 - 数据快照日 2026-11-28（技能 75.7k / 专家 42k / SkillHub 244k 实测）；市场每日上新，重要决策前用 `--live` 复核头部候选
@@ -166,10 +194,10 @@ python "{SKILL_DIR}/scripts/market_search.py" --check-package
   官方专家源当前有 1 万条硬顶（第 101 页起返回空），本脚本按 reco_rank/use_count/created_at 三种排序轮转合并来突破；
   若 `--stats` 显示不完整，检索与**名称自检**都会漏判，别拿它当全量结论
 - **重建索引不会倒退**：拉取按唯一 ID 合并写入而非覆盖，源端收紧上限时旧记录会保留
-- **换新电脑/首次安装的四个前提**（缺任一条都会"查不到市场技能"，且现在会给出对应诊断）：① 客户端**已登录且保持运行**（解密密钥只驻留其进程内存）；② Python 可用——`python` 不在 PATH 时改用 `py -3` 或 `python3`；③ 网络可达 `www.workbuddy.cn` 与 `api.skillhub.cn`，若设了失效的 `HTTPS_PROXY` 会自动直连重试一次；④ 用户名含中文不影响使用（请求体走 stdin、下载包走 stdout 由 Python 落盘，规避 curl 的 ANSI 路径解析）
-- 登录态目录同时探测 `CodeBuddyExtension` 与 `WorkBuddyExtension`（客户端迭代中两种命名都用过），只认前者会在新版客户端上"找不到登录态"
+- **换新电脑/首次安装的前提**：① 想看官方市场两源，需自备令牌或 cookie（不配也能用，只是官方两源跳过，SkillHub 与专家包照常返回）；② Python 可用——`python` 不在 PATH 时改用 `py -3` 或 `python3`；③ 网络可达 `www.workbuddy.cn` 与 `api.skillhub.cn`，若设了失效的 `HTTPS_PROXY` 会自动直连重试一次；④ 用户名含中文不影响使用（请求体走 stdin、下载包走 stdout 由 Python 落盘，规避 curl 的 ANSI 路径解析）
+- 本技能不探测任何客户端数据目录：需要令牌时只从环境变量与你指定的 cookie 文件取值（见上文「官方市场的凭据怎么来」）
 - **全程只读设计**：检索走查询 API、深检走 CDN 签名直链下载 zip 到本地缓存分析，均不经过任何安装/计数接口，不影响市场上任何技能的 install_count 等数据；只有用户自己在客户端里手动安装才产生真实安装数据
 - 专家（expert）解决"怎么想"，技能（skill）解决"怎么做"——需求偏咨询判断推荐专家，偏产出交付推荐技能，可同时推荐
 - 连接器暂无全量索引（官方无 REST 接口），涉及连接器需求时告知用户去客户端「连接器」页签查看
-- 数据文件缺失时：运行 `python "{SKILL_DIR}/scripts/pull_snapshot.py"` 重建本地索引（认证同 live 三级自动降级）。**注意默认命令不含 SkillHub**，社区市场缺失时该源整段报"数据文件不存在"，不会静默跳过——看到这条提示就补跑 `pull_snapshot.py skillhub`
+- 数据文件缺失时：运行 `python "{SKILL_DIR}/scripts/pull_snapshot.py"` 重建本地索引（认证方式同 live）。**注意默认命令不含 SkillHub**，社区市场缺失时该源整段报「数据文件不存在」，不会静默跳过——看到这条提示就补跑 `pull_snapshot.py skillhub`
 - `--live` 的 SkillHub/官方段只取关键词命中的头部若干条，**不是全量扫描**，输出标题里会写明"仅关键词命中前 N 条"；做重名自检或全面选型时必须以本地全量索引为准

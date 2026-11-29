@@ -18,7 +18,7 @@
 | [remove-visible-watermark](skills/remove-visible-watermark/) | 图片去可见水印（纯传统算法）：文字描边掩膜、纹理修复、结构引导融合、WorkBuddy 角标模板反算，不用生成式 AI、全程本地离线 | MIT |
 | [wechat-sticker-pack](skills/wechat-sticker-pack/) | 微信表情包整理打包：图片/视频素材转微信表情开放平台规范格式（静态 PNG/动态 GIF + 横幅/封面/图标），自带规范校验器 | MIT |
 | [private-image-compress](skills/private-image-compress/) | 隐私图片压缩：图片全程不离开本机（127.0.0.1 本地网页工具），不经过 AI 对话与外部服务器，零上传零记录，按平台限额自动寻优 | MIT |
-| [market-lens](skills/market-lens/) | 技能搜索引擎：说一句需求，在官方市场 7.6 万 + SkillHub 社区 24 万技能里全量检索，六维评分（契合/质量/效果/热度/活跃/权威）+ 玫瑰风向图，源码级深检（提示注入/硬编码密钥/危险调用，critical 熔断），发布前名称占用自检 --check-name，检索→评估→安装闭环 | Apache-2.0 |
+| [market-lens](skills/market-lens/) | 技能搜索引擎：说一句需求，在官方市场 7.6 万 + SkillHub 社区 24 万技能里全量检索，六维评分（契合/质量/效果/热度/活跃/权威）+ 玫瑰风向图，源码级深检（提示注入/硬编码密钥/危险调用，critical 熔断），发布前名称占用自检 --check-name，检索→评估→安装闭环。SkillHub 与专家包免登录即用，官方市场需自备令牌（不读取任何客户端凭据） | Apache-2.0 |
 
 ## 安装
 

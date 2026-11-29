@@ -2,6 +2,24 @@
 
 以下均为真实执行的测试结果，未做实测的项目不在此列。
 
+## 1.5.0 认证改造后的回归（2026-11-29）
+
+1.4.0 因包内 `scripts/wb_auth.py`（进程内存扫描 + 系统凭据解密 + AES 复刻）被市场安全审核判「涉及获取解密」驳回。1.5.0 整体移除该模块，本次针对改造后的认证行为重新实测：
+
+| 测试 | 方法 | 结果 |
+|---|---|---|
+| 官方接口匿名叫法 | 不带 authorization / cookie 直接 POST 技能列表 | **HTTP 401** `invalid_token` —— 证实无匿名入口，必须用户自备令牌 |
+| 无凭据时的降级 | 解压发布包到空目录（无 data/、无私用模块）跑 `--live --sources official_skills` | ✅ 明确提示"未提供官方市场凭据，官方源跳过"，给出两条自备做法，进程不崩 |
+| SkillHub 免登录 | 同一空目录跑 `--live --sources skillhub` | ✅ 正常返回 Top N（文档转Markdown / 会议纪要 / 专利解析） |
+| 本机零配置（适配器） | 本机 `scripts/custom_auth.py` → 本机私有模块 | ✅ 官方实时接口正常返回（发票类 Top 2） |
+| 打包自检 | `--check-package` | ✅ 通过；凭据获取类代码特征 0 命中 |
+| 包内容审计 | 解压后全文扫进程内存/凭据解密/登录态文件/JWT 模式 | ✅ 0 命中；本机路径 0 命中 |
+| 发布包构成 | 白名单逐个列出 | 7 文件 64,721 字节，首层直接 SKILL.md；**不含** `wb_auth.py` / `custom_auth.py` / `cache` / `data` / `__pycache__` |
+| 离线检索回归 | `"发票报销" --top 3` | ✅ 官方技能 75,809 条扫描、专家 26,156 条扫描，Top 3 与 1.4.0 一致 |
+| 脚本编译 | `py_compile` | ✅ market_search.py / pull_snapshot.py 通过 |
+
+> 下表 1.4.0 及更早的记录中，凡涉及"登录态 Bearer 解密""wb_auth.py 移植""三脚本编译"的条目均已随模块移除而失效，仅作历史留存。
+
 ## 检索
 
 | 查询 | 结果 |
@@ -56,7 +74,7 @@
 | bm25s (1822★) | MIT | MIT ✓ | 一致，MIT 全文已附 |
 | awesome-lint (860★) | MIT | MIT ✓ | 一致，MIT 全文已附 |
 | anthropics/skills (187579★) | （仅思路参考） | **无 LICENSE 文件** | 已在声明中如实标注无协议、未复制内容 |
-| canyexuanfan/agent-checkin-automation（同作者自有，★1） | MIT | MIT ✓ | 同作者项目非第三方引用；解密段移植内嵌为 wb_auth.py，来源已在模块头声明 |
+| canyexuanfan/agent-checkin-automation（同作者自有，★1） | MIT | MIT ✓ | 同作者项目非第三方引用；早期版本曾移植其登录态解密段，1.5.0 起该模块已整体移除 |
 | canyexuanfan/17-Skills（同作者自有，★22） | MIT | MIT ✓ | 同作者 Skill 合集，声明文件引用 |
 
 ## 认证自包含（v1.2.0 合并仓库 1.1.0 重构）
@@ -97,6 +115,6 @@
 
 ## 已知边界（未实测/不支持）
 
-- 未在 macOS/Linux 验证（登录态解密路径为 Windows 专属；SkillHub 免登录功能跨平台应可用）
+- 未在 macOS/Linux 实测；1.5.0 起认证只走环境变量与用户自建 cookie 文件，无平台专属代码，跨平台应可用（SkillHub 与专家包本身免登录）
 - 静态分析不能替代运行时沙箱；动态行为不在检测范围
 - 深检缓存依赖磁盘空间（每包约几十 KB~几 MB）
