@@ -1,6 +1,8 @@
 # market-lens —— 技能搜索引擎
 
-> v1.4.0（2026-11-29）｜一句话需求，全市场找技能：**32 万+ 候选秒级检索 → 六维量化打分 + 玫瑰风向图 → 10 项源码级深检 → 给出有依据的最优推荐 → 用户确认后一键安装**。检索/深检全程只读，不影响市场上任何技能的统计数据。
+> v1.4.1（2026-11-30）｜一句话需求，全市场找技能：**32 万+ 候选秒级检索 → 六维量化打分 + 玫瑰风向图 → 10 项源码级深检 → 给出有依据的最优推荐 → 用户确认后一键安装**。检索/深检全程只读，不影响市场上任何技能的统计数据。
+>
+> 1.4.1 主要是认证链加固：解密密钥优先复用本机已落盘文件（15 秒 → 0.3 秒）、解密失败不再静默换账号、令牌移出进程命令行。
 
 ## 它解决什么问题
 
@@ -60,6 +62,9 @@ python scripts/market_search.py --stats
 ## 认证（三级自动降级，免配置）
 
 1. **零配置**：自动解密本机 WorkBuddy 客户端登录态（`%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info`），Bearer 令牌直接调门户 API，只读不写
+   - 解密密钥定位按代价排序：进程内记忆 → `WORKBUDDY_ATREST_KEY` → `WORKBUDDY_ATREST_KEY_FILE` → **复用本机已落盘的 `protector.json`**（keyId 与当前信封一致才采用，命中约 0.3 秒）→ 运行中客户端进程内存（约 15 秒）→ DPAPI blob
+   - `python scripts/wb_auth.py --status` 可查看本机实际走的是哪一级；`python scripts/selftest_auth.py` 可交叉验证两条解密链路输出逐字节一致
+   - 令牌只经 stdin 传给 curl（`curl -K -`），不出现在进程命令行
 2. **Cookie 兜底**：`config.json` 的 `auth.cookie_file`（浏览器 F12 → Copy as cURL 提取）
 3. **环境变量**：`WORKBUDDY_BEARER_TOKEN` 显式指定
 

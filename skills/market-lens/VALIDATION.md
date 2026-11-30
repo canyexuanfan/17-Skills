@@ -95,6 +95,50 @@
 
 官方技能源同类（展示名含「技能」+ 找/搜/发现/雷达/猎/推荐/选/导航）共 93 个，按装机量：技能发现神器-FindSkills-WB 108,882；技能发现与选型索引 9,242；技能路由筛选助手 8,357；本技能改名前进 36。差距主因是展示名不含检索词、描述写成功能说明而非触发条件清单，故 1.4.0 同步重写这两项。
 
+## v1.4.1 实测（2026-11-30，Windows 11 + Python 3.13）
+
+本轮只动认证链与请求层，检索打分逻辑未改。
+
+### 解密性能
+
+| 场景 | 改前 | 改后 |
+|---|---:|---:|
+| 单次解密（本机无落盘密钥，走内存扫描） | 29.2s | 15.2s |
+| 单次解密（本机已有 `protector.json`，复用） | — | **0.33s** |
+| 同进程第二次解密 | 29.2s | **0.00s** |
+| 耗时分段 | DPAPI 扫 6,818 文件 15s **零命中** + 内存 18s 命中 | 内存 15s 命中，DPAPI 仅兜底 |
+
+### 行为与边界
+
+| 测试 | 结果 |
+|---|---|
+| 解密失败是否换账号 | ✅ 直接停（`CredentialDecryptError`），只有「未登录 / 已过期」才回退且打 stderr 带两边 uid |
+| 密钥文件过期（keyId 不匹配） | ✅ 静默跳过并记入 `reuse_skipped`，不硬解；提示「旧密钥文件已失效」 |
+| 本机完全无密钥文件 | ✅ 14.2s 后 `suggest_install=true`，触发 A/B 二选一 |
+| 客户端未运行 | ✅ 13.8s 后给出 4 条可操作路径，不再只说「未找到登录态」 |
+| `WORKBUDDY_ATREST_KEY` 给错密钥 | ✅ 0.0s 报 keyId 不匹配（不再等解密失败） |
+| 进程匹配 | ✅ 放宽为文件名含 workbuddy/codebuddy，本机匹配 9 个进程，16.05s 解出 |
+| macOS | `install_supported=false`，`suggest_install` 恒 false，不给 B 选项 |
+
+### 安全
+
+| 测试 | 结果 |
+|---|---|
+| 进程命令行残留令牌 | ✅ argv 仅 `['curl','-K','-']`，`SECRET123` / `COOKIE456` 均不在 argv |
+| header 注入 | ✅ header 值中的换行压成空格，防 config 被解析成换行 |
+| 中文 body 端到端 | ✅ 本地回显服务收到完整中文 body + authorization + content-type |
+| 令牌落盘 | ✅ 模块仍不写任何凭证；`--status` 只输出掩码（`eyJhbG...Vixg`） |
+
+### 一致性与发布
+
+| 测试 | 结果 |
+|---|---|
+| 与签到项目交叉验证（`scripts/selftest_auth.py`） | ✅ 同一份 `protector.json` 解同一信封，两条链路各 1,514 字符，逐字节相同 |
+| 真实检索 `"发票 报销" --live` | ✅ 官方技能 + SkillHub 双源正常返回（总 50.9s，其中解密 15s） |
+| `--check-package` | ✅ 通过 |
+| 四脚本语法编译 | ✅ wb_auth / market_search / selftest_auth / pull_snapshot 全通过 |
+| 远端文件行尾 | ✅ 六个文件 CR=0，`selftest_auth.py` 已随包发布 |
+
 ## 已知边界（未实测/不支持）
 
 - 未在 macOS/Linux 验证（登录态解密路径为 Windows 专属；SkillHub 免登录功能跨平台应可用）
