@@ -28,6 +28,15 @@ import time
 # 登录态文件定位
 # ===========================================================================
 
+class CredentialDecryptError(RuntimeError):
+    """加密登录态解不开（缺密钥 / 缺依赖 / 密钥已轮换）。
+
+    必须与「身份不可用」（未登录、已过期）分开：前者是本机部署问题，换个候选文件
+    继续试只会拿另一个账号的 token 去查市场，还会把「缺 atRestSecretKey」误报成
+    「令牌失效」，用户按提示去重新登录也修不好。
+    """
+
+
 def _auth_candidates():
     """按操作系统返回 WorkBuddy 登录态文件候选路径，依次探测。
 
@@ -502,10 +511,17 @@ def _list_workbuddy_pids():
                     ("dwFlags", wintypes.DWORD),
                     ("szExeFile", wintypes.WCHAR * 260)]
 
-    names = {"workbuddy.exe"}
+    # 与签到脚本 mem_scan.py 同一策略：按文件名包含 workbuddy / codebuddy 匹配，
+    # 不绑安装路径、不绑单一版本名。客户端换发行渠道时主进程可能叫 CodeBuddy.exe
+    # 或带后缀，精确名匹配会在换机 / 升级后「找不到进程」，却报成密钥定位失败。
+    names = {"workbuddy.exe", "codebuddy.exe"}
     extra = os.environ.get("WORKBUDDY_PROCESS_NAMES", "")
     if extra:
         names |= {n.strip().lower() for n in extra.split(",") if n.strip()}
+
+    def _is_client_exe(n):
+        n = (n or "").lower()
+        return n in names or (n.endswith(".exe") and ("workbuddy" in n or "codebuddy" in n))
 
     kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
     kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
@@ -522,8 +538,7 @@ def _list_workbuddy_pids():
         entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
         ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
         while ok:
-            name = entry.szExeFile
-            if name and name.lower() in names:
+            if _is_client_exe(entry.szExeFile):
                 pids.append(int(entry.th32ProcessID))
             ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
     finally:
@@ -709,34 +724,143 @@ def _discover_at_rest_key_from_memory(target_key_id):
         return None
 
 
+# ---- 复用本机已落盘的 at-rest 密钥 -----------------------------------------
+# 本机若有其它工具（例如自动签到）已经提取过密钥并落盘，直接读来用，省掉每次
+# 重扫 3GB 内存的 15 秒。这里不写死任何项目名，只扫「工具根目录」下的
+# *\protector.json，别人的同名工具、自己手工放的文件都能命中。
+_REUSE_KEY_PATTERNS = (
+    ("~", "tools", "*", "protector.json"),
+    ("C:\\", "tools", "*", "protector.json"),
+    ("~", ".workbuddy", "market-lens-key.json"),
+)
+# 被发现但校验未通过的文件（多半是密钥已轮换），供诊断输出
+REUSE_SKIPPED = []
+# 本次密钥的真实来源，供诊断/自检输出
+KEY_SOURCE = ""
+
+
+def _key_file_candidates():
+    """枚举本机可能存有 at-rest 密钥的文件（去重保序）。"""
+    import glob
+    out = []
+    for parts in _REUSE_KEY_PATTERNS:
+        pat = os.path.join(os.path.expanduser(parts[0]), *parts[1:])
+        if "*" in pat:
+            out.extend(sorted(glob.glob(pat)))
+        elif os.path.isfile(pat):
+            out.append(pat)
+    seen, uniq = set(), []
+    for p in out:
+        rp = os.path.abspath(p)
+        if rp not in seen:
+            seen.add(rp)
+            uniq.append(rp)
+    return uniq
+
+
+def _reuse_existing_key(target_key_id):
+    """复用本机已落盘的 at-rest 密钥，返回 (key, path) 或 (None, None)。
+
+    只认 keyId 与当前登录态信封一致的文件。密钥轮换后旧文件会不一致，此时**静默跳过**
+    并记进 REUSE_SKIPPED——找到文件不等于文件还管用，不能拿过期密钥去硬解。
+    """
+    del REUSE_SKIPPED[:]
+    for p in _key_file_candidates():
+        try:
+            if os.path.getsize(p) > 8192:   # 密钥文件不该这么大，避免误读大文件
+                continue
+            raw = open(p, "rb").read()
+        except Exception:
+            continue
+        cands = []
+        try:
+            obj = json.loads(raw.decode("utf-8", "replace"))
+            if isinstance(obj, dict):
+                for k in ("atRestSecretKey", "at_rest_secret_key", "secret"):
+                    if isinstance(obj.get(k), str):
+                        cands.append(obj[k].encode("utf-8"))
+        except Exception:
+            pass
+        cands.append(raw)  # 也可能是裸密钥串 / DPAPI blob
+        for c in cands:
+            try:
+                key = _candidate_to_at_rest_key(c, target_key_id)
+            except Exception as e:
+                REUSE_SKIPPED.append((p, str(e)[:80]))
+                continue
+            if key:
+                return key, p
+    return None, None
+
+
+# 进程内密钥记忆（keyId -> atRestSecretKey）。只在内存里，不落盘、不打印。
+# 一次检索会反复组装请求头（四大数据源 + 10 项深检），没有它每轮都要重扫一遍内存。
+_AT_REST_KEY_MEMO = {}
+
+
 def _discover_at_rest_key(target_key_id):
     """定位并解开 atRestSecretKey（44 字符规范 base64），要求其派生 keyId == target_key_id。
 
-    优先顺序：
-      1) 环境变量 WORKBUDDY_ATREST_KEY（直接给密钥串）
-      2) 环境变量 WORKBUDDY_ATREST_KEY_FILE（指向密钥文件）
-      3) 扫描登录态所在 Data 目录下的 DPAPI blob，逐个解开并校验 keyId
-      4) 扫描运行中 WorkBuddy.exe 进程内存（5.6.2 密钥只驻留内存、磁盘无落盘文件的可靠途径）
-    返回 atRestSecretKey 字符串；找不到则抛 RuntimeError（带可操作提示）。
+    优先顺序按**代价与命中率**排，快的在前：
+      1) 进程内记忆（本进程本轮已解出过）
+      2) 环境变量 WORKBUDDY_ATREST_KEY（直接给密钥串）
+      3) 环境变量 WORKBUDDY_ATREST_KEY_FILE（指向密钥文件）
+      4) 复用本机已落盘的密钥文件（本机装过会自动签到的工具就直接白捡，约 0.1s）
+      5) 扫描运行中客户端进程内存（5.6.2+ 密钥只驻留内存，唯一可靠途径，约 15s）
+      6) 扫描登录态所在 Data 目录下的 DPAPI blob（兼容 5.6.2 之前个别落盘，约 15s 且常零命中）
+
+    第 6 步原为第 3 步：本机实测扫 6818 个文件耗 15s、命中 0，而内存扫描 18s 直接命中，
+    故把大概率无效的 DPAPI 扫描后置，单次解密 29s → 15s。第 4 步是新增的「白捡」路径：
+    本机已有工具落盘过密钥时直接复用，耗时降到 0.1s（见 _reuse_existing_key）。
     """
-    # 1) 直接给密钥
+    global KEY_SOURCE
+    memo = _AT_REST_KEY_MEMO.get(target_key_id)
+    if memo:
+        return memo
+    # 1) 直接给密钥（必须校验 keyId）
+    #    密钥轮换后旧值仍能通过「44 字符规范 base64」这道格式检查，带着旧密钥去解密
+    #    只会得到 MAC check failed 之类的底层报错，用户看不出是密钥过期。
     env_key = os.environ.get("WORKBUDDY_ATREST_KEY")
     if env_key:
-        _derive_at_rest_key(env_key)  # 仅校验格式
+        _key, kid = _derive_at_rest_key(env_key)
+        if kid != target_key_id:
+            raise RuntimeError(
+                "WORKBUDDY_ATREST_KEY 与当前登录态不匹配：该密钥派生 keyId=%s，"
+                "登录态信封需要 keyId=%s。多半是客户端已轮换密钥，"
+                "请删掉这个环境变量改走自动发现，或换成最新密钥。" % (kid, target_key_id))
+        _AT_REST_KEY_MEMO[target_key_id] = env_key
+        KEY_SOURCE = "环境变量 WORKBUDDY_ATREST_KEY"
         return env_key
     # 2) 密钥文件（可能是 DPAPI 密文，也可能是明文 44 字符串）
     env_file = os.environ.get("WORKBUDDY_ATREST_KEY_FILE")
     if env_file and os.path.isfile(env_file):
         try:
             raw = open(env_file, "rb").read()
-            return _candidate_to_at_rest_key(raw, target_key_id)
+            key = _candidate_to_at_rest_key(raw, target_key_id)
+            _AT_REST_KEY_MEMO[target_key_id] = key
+            KEY_SOURCE = "环境变量 WORKBUDDY_ATREST_KEY_FILE"
+            return key
         except Exception:
             pass
-    # 3) 扫描 DPAPI blob 自动发现
-    roots = _at_rest_scan_roots()
-    DPAPI_MAGIC = b"\x01\x00\x00\x00\xd0\x8c\x9d\x0a"
+    # 3) 复用本机已落盘的密钥（其它工具提取过就直接读，省掉 15 秒内存扫描）
+    reused, reused_path = _reuse_existing_key(target_key_id)
+    if reused:
+        _AT_REST_KEY_MEMO[target_key_id] = reused
+        KEY_SOURCE = "复用本机密钥文件 %s" % reused_path
+        return reused
+    # 4) 扫描运行中客户端进程内存（5.6.2 的 atRestSecretKey 不落盘、只驻留 WorkBuddy.exe 内存）
+    try:
+        mem_key = _discover_at_rest_key_from_memory(target_key_id)
+    except Exception:
+        mem_key = None
+    if mem_key:
+        _AT_REST_KEY_MEMO[target_key_id] = mem_key
+        KEY_SOURCE = "扫描客户端进程内存"
+        return mem_key
+    # 5) DPAPI blob 兜底（慢，5.6.2+ 通常不落盘）
     dpapi_tried = 0
-    for root in roots:
+    DPAPI_MAGIC = b"\x01\x00\x00\x00\xd0\x8c\x9d\x0a"
+    for root in _at_rest_scan_roots():
         if not os.path.isdir(root):
             continue
         for path, size in _iter_candidate_files(root):
@@ -755,20 +879,21 @@ def _discover_at_rest_key(target_key_id):
             try:
                 candidate = _candidate_to_at_rest_key(blob, target_key_id)
                 if candidate:
+                    _AT_REST_KEY_MEMO[target_key_id] = candidate
+                    KEY_SOURCE = "DPAPI blob %s" % path
                     return candidate
             except Exception:
                 continue
-    # 4) 扫描运行中客户端进程内存（5.6.2 的 atRestSecretKey 不落盘、只驻留 WorkBuddy.exe 内存）
-    try:
-        mem_key = _discover_at_rest_key_from_memory(target_key_id)
-    except Exception:
-        mem_key = None
-    if mem_key:
-        return mem_key
+    stale = ""
+    if REUSE_SKIPPED:
+        stale = ("注：发现 %d 个本机已有的密钥文件，但 keyId 与当前登录态不符"
+                 "（多半是客户端已轮换密钥），已跳过：\n" % len(REUSE_SKIPPED)
+                 + "\n".join("  - %s：%s" % (pp, ee) for pp, ee in REUSE_SKIPPED[:3]) + "\n")
     raise RuntimeError(
         "无法在本机定位 WorkBuddy 5.6.2+ 的 atRestSecretKey"
-        "（已尝试 %d 个 DPAPI blob 与运行中客户端进程内存扫描）。\n"
-        "可选项：\n"
+        "（已尝试运行中客户端进程内存扫描与 %d 个 DPAPI blob）。\n" % dpapi_tried
+        + stale
+        + "可选项：\n"
         "  (a) 确认 WorkBuddy 客户端已启动并登录（密钥只驻留客户端进程内存，客户端未运行则无法解密），"
         "且本脚本与客户端在同一 Windows 用户下运行；\n"
         "  (b) 复制本机登录态所在 Data 目录下由 WorkBuddy 加密的密钥文件，设置环境变量 "
@@ -776,7 +901,7 @@ def _discover_at_rest_key(target_key_id):
         "  (c) 直接设置 WORKBUDDY_ATREST_KEY=<44字符规范base64>；\n"
         "  (d) 退回 WorkBuddy 5.5.x 客户端（该版本登录态为明文，旧脚本即可用）。\n"
         "注：客户端以管理员权限运行而本脚本未提权（或相反）时，进程内存扫描会被系统拒绝。"
-        % dpapi_tried)
+    )
 
 
 def _candidate_to_at_rest_key(blob_or_text, target_key_id):
@@ -882,42 +1007,85 @@ def load_token(auth_path):
     try:
         token = decrypt_access_token_field(raw)
     except Exception as e:
-        raise RuntimeError(
+        raise CredentialDecryptError(
             "读取/解密 accessToken 失败（可能为 5.6.2+ 加密登录态）: %s" % e)
     domain = auth.get("domain") or "www.codebuddy.cn"
     _check_expiry(auth)
     return token, domain
 
 
-def load_token_best():
-    """依次尝试所有候选登录态文件，返回 (token, domain, auth_path)。
+def _account_uid(auth_path):
+    """只读取出该登录态的 uid，用于回退时判断是否换了账号（读不到返回空串）。"""
+    try:
+        with open(auth_path, "r", encoding="utf-8") as f:
+            return ((json.load(f).get("account") or {}).get("uid") or "")
+    except Exception:
+        return ""
 
-    对每个候选：
-      - 明文 JWT 直接用；
-      - 加密信封（5.6.2+）则尝试本地解密（密钥可定位才成功）。
-    某候选读取/解密失败（如加密态找不到 atRestSecretKey）则跳过、继续下一个；
-    全部失败才汇总报错。这样在「桌面客户端登录态被加密、但 WorkBuddy 代理自带明文
-    兜底登录态 ~/.workbuddy/auth 可用」的 5.6.2 场景下，仍能正常签到，
-    无需手动设置 WORKBUDDY_ATREST_KEY。
+
+def _ai_only_hint():
+    """本机只存在 workbuddy-desktop-ai.info 时的说明。
+
+    该文件对应 www.workbuddy.ai 上的**另一个账号**，绝不能自动拿来用（会查成别人的
+    市场、占别人额度）；但用户只登录了 .ai 版客户端时，单报「未找到登录态」会让人
+    完全摸不着头脑，所以这里只做提示、不做自动切换。
     """
-    errors = []
+    home = os.path.expanduser("~")
+    cands = []
+    for env in ("LOCALAPPDATA", "APPDATA"):
+        base = os.environ.get(env, "")
+        if base:
+            for pkg in ("CodeBuddyExtension", "WorkBuddyExtension"):
+                cands.append(os.path.join(base, pkg, "Data", "Public", "auth",
+                                          "workbuddy-desktop-ai.info"))
+    for p in cands:
+        if os.path.isfile(p):
+            return ("\n提示：检测到 %s（uid=%s，WorkBuddy .ai 版登录态）。"
+                    "该文件通常属于另一个账号，故不自动使用；"
+                    "确需用它请显式设置 WORKBUDDY_BEARER_TOKEN。"
+                    % (p, _account_uid(p) or "未知"))
+    return ""
+
+
+def load_token_best():
+    """依次尝试候选登录态文件，返回 (token, domain, auth_path)。
+
+    回退规则（与签到脚本对齐）：
+      · 解密失败（缺密钥 / 缺依赖 / 密钥轮换）→ 立刻抛 CredentialDecryptError，
+        **不换候选**。换候选等于换另一套扩展目录背后的账号，结果是查成别人的市场，
+        还把「缺密钥」误报成「令牌失效」。
+      · 只有「身份不可用」（未登录、已过期）才允许换下一个候选，且必须留痕：
+        打出跳过了哪个、改用哪个、两者 uid 是否相同。
+    """
+    skipped = []
     for p in _auth_candidates():
         if not os.path.isfile(p):
             continue
         try:
             token, domain = load_token(p)
-            return token, domain, p
+        except CredentialDecryptError:
+            raise
         except Exception as e:
-            errors.append((p, str(e)))
+            skipped.append((p, str(e)))
             continue
-    if not errors:
-        raise RuntimeError("未找到本机登录态文件，请确认 WorkBuddy 已登录")
+        if skipped:
+            prev_p, prev_err = skipped[-1]
+            prev_uid, cur_uid = _account_uid(prev_p), _account_uid(p)
+            sys.stderr.write(
+                "[wb_auth] 已跳过不可用登录态 %s（%s），改用 %s；uid %s → %s%s\n"
+                % (prev_p, prev_err.splitlines()[0][:80], p,
+                   prev_uid or "未知", cur_uid or "未知",
+                   "" if prev_uid == cur_uid else "（⚠ 账号不同）"))
+        return token, domain, p
+    if not skipped:
+        raise RuntimeError("未找到本机登录态文件，请确认 WorkBuddy 已登录" + _ai_only_hint())
     raise RuntimeError(
-        "所有候选登录态文件均无法读取/解密 accessToken（共 %d 个）：\n" % len(errors)
-        + "\n".join("  - %s: %s" % (pp, ee) for pp, ee in errors)
-        + "\n建议：若均为 5.6.2+ 加密登录态且无法自动定位密钥，请设置 "
-          "WORKBUDDY_ATREST_KEY（或 WORKBUDDY_ATREST_KEY_FILE）后重试，"
-          "或确保以同一 Windows 用户运行脚本。"
+        "所有候选登录态文件均无法读取 accessToken（共 %d 个）：\n" % len(skipped)
+        + "\n".join("  - %s: %s" % (pp, ee) for pp, ee in skipped)
+        + "\n建议：确认 WorkBuddy 客户端已登录并保持运行（5.6.2+ 的 atRestSecretKey "
+          "只驻留客户端进程内存，客户端未启动则无法解密）；"
+          "或设置 WORKBUDDY_ATREST_KEY（/ WORKBUDDY_ATREST_KEY_FILE）后重试。"
+        + _ai_only_hint()
     )
 
 
@@ -925,3 +1093,59 @@ def mask_token(t):
     if not t:
         return "<empty>"
     return t[:6] + "..." + t[-4:]
+
+
+def status():
+    """凭证自检，输出 JSON 供调用方（技能/Skill）决定下一步。
+
+    三种结论，对应三种交互：
+      ok=True  且 key_source 含「复用」→ 已就绪，不打扰用户
+      ok=True  且 key_source 含「内存」→ 可用但每次约 15s，可提示「要不要装那个带每日签到的工具」
+      ok=False                      → 解不开，必须让用户二选一（本模块自动解密 / 装那个工具）
+    """
+    out = {
+        "ok": False,
+        "auth_file": None,
+        "uid": None,
+        "domain": None,
+        "token": None,
+        "key_source": None,
+        "reuse_candidates": _key_file_candidates(),
+        "reuse_skipped": [],
+        "suggest_install": False,
+        # 那个带每日签到的工具，密钥提取是 Win32 内存扫描实现，非 Windows 装了也取不到
+        "install_supported": sys.platform.startswith("win"),
+        "error": None,
+    }
+    try:
+        tok, dom, path = load_token_best()
+    except Exception as e:
+        out["error"] = "%s: %s" % (type(e).__name__, str(e))
+        out["reuse_skipped"] = [{"path": p, "why": w} for p, w in REUSE_SKIPPED]
+        out["suggest_install"] = out["install_supported"]
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 1
+    out.update({
+        "ok": True,
+        "auth_file": path,
+        "uid": _account_uid(path),
+        "domain": dom,
+        "token": mask_token(tok),
+        "key_source": KEY_SOURCE or "未知",
+        "reuse_skipped": [{"path": p, "why": w} for p, w in REUSE_SKIPPED],
+        # 走内存扫描说明本机没有落盘密钥：能用，但每次要重扫 15s
+        "suggest_install": ("内存" in (KEY_SOURCE or "")) and out["install_supported"],
+    })
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser(description="market-lens 本机凭证自检（只读，不打印完整令牌）")
+    ap.add_argument("--status", action="store_true", help="输出 JSON 凭证状态并退出")
+    args = ap.parse_args()
+    if args.status:
+        sys.exit(status())
+    ap.print_help()

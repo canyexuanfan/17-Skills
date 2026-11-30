@@ -1,5 +1,38 @@
 # 更新日志
 
+## 1.4.1（2026-11-30）
+
+**主题：凭据模块的三处硬伤——解密慢一半、失败会换账号、令牌在进程命令行里裸奔。**
+
+### 为什么改
+`scripts/wb_auth.py` 是从签到脚本移植过来的，但只搬了解密算法，没搬后来补的三处边界。
+本机只有一个账号、一个候选登录态，正好把「换账号」「缺密钥」两条路径全掩盖了，
+所以装完用着没感觉。
+
+### 改动
+- **单次解密 29.2s → 15.2s**（本机实测）：`_discover_at_rest_key` 原来先扫 DPAPI blob（6818 个文件、15s、零命中），再扫进程内存（18s、命中）。5.6.2+ 的 atRestSecretKey 本就不落盘，第一步几乎永远白跑。现改为内存优先、DPAPI 仅兜底；同进程内加 `_AT_REST_KEY_MEMO`，同 keyId 第二次直接 0.00s（一次检索会反复组装请求头，原来每轮重扫）。
+- **解密失败不再静默换候选**：新增 `CredentialDecryptError`。原来 `load_token_best` 对任何异常都「跳过、试下一个」，而候选含 `CodeBuddyExtension` / `WorkBuddyExtension` / `~/.workbuddy` 三处，两套客户端登录不同账号时会拿别人的 token 查市场，401 还提示「令牌失效」，用户重登录也修不好。现在只有「未登录 / 已过期」允许换候选，且必打一行 stderr（含两边 uid 与「⚠ 账号不同」）。
+- **令牌不再出现在进程命令行**：`_curl_json` 原来用 `curl -H "authorization: Bearer …"`，同机任何进程读 `Win32_Process.CommandLine` 就能拿走令牌，进程审计/崩溃转储还会把它持久化。现全部参数改走 `curl -K -`（config 从 stdin 读），命令行只剩 `curl -K -` 本身；cookie 一并解决，顺带绕开「TEMP 含中文时 @文件 读不到」的老坑。
+- **`.ai` 登录态不再「神秘失踪」**：本机存在 `workbuddy-desktop-ai.info`（另一账号）。该文件不自动使用是对的——它属于另一个账号；但以前只报「未找到登录态」。现在报错会点明「检测到 .ai 版登录态、属于另一账号、故不自动使用」。
+- **补齐两处与签到脚本（`C:\tools\wb-checkin`）对不齐的地方**：①进程匹配从精确 `workbuddy.exe` 放宽为「文件名含 workbuddy / codebuddy」，与 `mem_scan.py` 同策略——否则客户端换发行渠道改名成 `CodeBuddy.exe` 或带后缀时，会「找不到进程」却报成密钥定位失败；②`WORKBUDDY_ATREST_KEY` 直给的密钥现在校验 keyId，密钥轮换后不再只抛 `MAC check failed`，而是明确报「该密钥 keyId=c9534a8b… 与登录态需要的 9127dea1… 不匹配，多半是客户端已轮换」。
+- **复用本机已落盘的密钥（0.33s vs 15s）**：新增 `_reuse_existing_key`，扫 `~/tools/*/protector.json`、`C:\tools\*\protector.json`、`~/.workbuddy/market-lens-key.json`，JSON / 裸密钥串 / DPAPI blob 三种格式都认，**keyId 与当前信封一致才采用**；不一致的记进 `reuse_skipped` 静默跳过（密钥轮换后不能拿旧密钥硬解）。本机实测自检从 15s 降到 0.33s。
+- **新增 `python scripts/wb_auth.py --status`**：输出 JSON（`ok` / `key_source` / `suggest_install` / `reuse_candidates` / `reuse_skipped`），给 SKILL.md 的首次自检用，避免让模型去解析 stderr。
+- **SKILL.md 增加「开始前凭证自检」**：复用命中 → 静默通过不打扰用户；走内存扫描 → 提示约 15 秒；解不开 → 给用户「A 用自带解密模块 / B 装作者的自动签到工具（落盘密钥后秒开且每日签到）」二选一，并说明两者解密实现一致。B 只在用户选中后才给安装命令，SKILL.md 正文不出现仓库链接与 star 数（避免变成推广位）；同时标注 macOS 不适用 B（签到工具的内存扫描是 Win32 实现）。
+- **新增 `scripts/selftest_auth.py`**：交叉验证两条解密链路——若本机存在签到侧模块，就用同一份 `protector.json` 解同一个信封，比对输出是否逐字节相同；不存在则跳过。让「两边一致」可复验，而不是口头承诺。
+
+### 验证
+- `--live` 真实检索「发票 报销」：官方技能 + SkillHub 双源正常返回，总耗时 50.9s（其中解密 15s）
+- 行为单测：解密失败必停 ✅、过期回退留痕 ✅（打出 `uidA → uidB（⚠ 账号不同）`）、全失败含 .ai 提示 ✅
+- 请求层单测：argv 只剩 `['curl', '-K', '-']`，`SECRET123` / `COOKIE456` 均不在 argv
+- 本地回显服务端到端：中文 body、authorization、content-type 全部完整到达
+- 失败场景实测：模拟客户端未运行 → 13.8s 后给出 4 条可操作路径；`WORKBUDDY_ATREST_KEY` 给错密钥 → 0.0s 报 keyId 不匹配（不再等解密失败）
+- 放宽进程匹配后真实解密仍成功：匹配到 9 个客户端进程，16.05s 解出 token
+- `--check-package` 自检通过
+
+### 已知边界（非本次范围）
+- 15s 是「密钥不落盘」的代价：密钥只驻留客户端进程内存，每开新进程都要重扫。想更快只能显式给 `WORKBUDDY_ATREST_KEY` / `WORKBUDDY_ATREST_KEY_FILE`（已支持），或把密钥落盘（本模块坚持不写盘，故不做）。
+- macOS 无内存扫描（Win32 实现），需手工给密钥环境变量。
+
 ## 1.4.0（2026-11-29）
 
 **主题：市场展示名从「全市场技能侦察官」改为「技能搜索引擎」——名字要能被搜到、被看懂。**

@@ -465,33 +465,61 @@ def render_radar_svg(cands, out_path, title="market-lens 六维评分"):
     return out_path
 
 # ---------------- 实时补搜 ----------------
+def _curl_esc(s):
+    """curl config 双引号字符串转义（\\ 与 " 必须转义，换行等控制字符同样）。"""
+    return (str(s).replace("\\", "\\\\").replace('"', '\\"')
+            .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t"))
+
+
+def _curl_cfg(url, method, hdrs, payload, timeout, noproxy=False):
+    """把一次请求编成 curl config 文本（由 stdin 喂给 `curl -K -`）。"""
+    lines = [
+        'url = "%s"' % _curl_esc(url),
+        'request = "%s"' % _curl_esc(method),
+        "silent",
+        "max-time = %d" % int(timeout),
+        'write-out = "\\n__WB_STATUS__%{http_code}"',
+    ]
+    if noproxy:
+        lines.append('noproxy = "*"')
+    for k, v in hdrs.items():
+        # 头值里的换行压成空格：curl config 会把 \n 解析成换行，等于允许 header 注入
+        v = str(v).replace("\r", " ").replace("\n", " ")
+        lines.append('header = "%s: %s"' % (_curl_esc(k), _curl_esc(v)))
+    if payload is not None:
+        lines.append('data-binary = "%s"' % _curl_esc(payload.decode("utf-8")))
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
 def _curl_json(url, method="GET", body=None, headers=None, timeout=30, retries=3, with_status=False):
     """用 curl 子进程请求（本机 urllib 走 Clash TUN 有 SSL EOF 问题，curl 已验证稳定）
 
-    请求体统一走 stdin（--data-binary @-），不再落临时文件：
-    新电脑的用户名/TEMP 若含中文，curl 在 Windows 下按 ANSI 打开 @文件 会读不到内容，
-    表现为"接口返回空/非 JSON"这类极难排查的偶发失败。
+    全部参数走 `curl -K -`（config 从 stdin 读），命令行里只剩 curl 可执行文件本身：
+      · Bearer 令牌与 cookie 不再出现在进程命令行。原来用 `-H "authorization: Bearer …"`，
+        而同机任何进程都能读到 Win32_Process.CommandLine，等于把令牌广播给整台机器，
+        进程审计/崩溃转储还会把它持久化下来。
+      · body 也从 config 走，同时绕开「用户名或 TEMP 含中文时 curl 按 ANSI 打开 @文件
+        读不到内容」的老坑（原先用 --data-binary @- 只是为了避开它，现在一并解决）。
+    需 curl >= 7.55（本机 8.8.0 实测通过，含中文 body 与含引号 header）。
     """
-    hdrs = {"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"}
+    hdrs = {
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36",
+        "accept": "application/json",
+        "content-type": "application/json",
+    }
     hdrs.update(headers or {})
     payload = None
     if body is not None:
         text = body if isinstance(body, str) else json.dumps(body)
         payload = text.encode("utf-8")
-    base = [_curl_bin(), "-s", "-X", method, url,
-            "-H", "accept: application/json", "-H", "content-type: application/json",
-            "--max-time", str(timeout), "-w", "\n__WB_STATUS__%{http_code}"]
-    for k, v in hdrs.items():
-        base += ["-H", f"{k}: {v}"]
-    if payload is not None:
-        base += ["--data-binary", "@-"]
-    cmds = [base]
+    cfgs = [_curl_cfg(url, method, hdrs, payload, timeout)]
     if _PROXY_ENV:  # 失效代理兜底：同一轮再直连试一次
-        cmds.append(base + ["--noproxy", "*"])
+        cfgs.append(_curl_cfg(url, method, hdrs, payload, timeout, noproxy=True))
     last_status = 0
     for attempt in range(retries):
-        for cmd in cmds:
-            p = subprocess.run(cmd, input=payload, capture_output=True, timeout=timeout + 10)
+        for cfg in cfgs:
+            p = subprocess.run([_curl_bin(), "-K", "-"], input=cfg,
+                               capture_output=True, timeout=timeout + 10)
             raw = p.stdout.decode("utf-8", errors="replace")
             status = 0
             if "__WB_STATUS__" in raw:
@@ -610,7 +638,12 @@ def _load_bearer(cfg):
             uid = (cfg.get("auth", {}).get("user_id") or "")
         return token, uid, "本机客户端登录态（自动解密）"
     except Exception as e:
-        _AUTH_DIAG.append("本机登录态解密失败：%s" % str(e).replace("\n", " ")[:300])
+        # 解密失败＝本机部署问题（缺 atRestSecretKey / 缺依赖），不是令牌失效。
+        # 两者必须分开报：否则用户会按「令牌失效」去重新登录，登录完照样解不开。
+        kind = ("加密登录态解不开（本机部署问题，重登录无效）："
+                if type(e).__name__ == "CredentialDecryptError"
+                else "本机登录态读取失败：")
+        _AUTH_DIAG.append(kind + str(e).replace("\n", " ")[:300])
     return None, None, "本机登录态不可用（可设置 WORKBUDDY_BEARER_TOKEN 或 auth.cookie_file）"
 
 def _auth_headers(cfg, top=None):
