@@ -1,0 +1,11 @@
+# 行尾由仓库统一规定，不依赖各人本机的 core.autocrlf 设置。
+# 背景：Windows 上 core.autocrlf=true 会把 .sh 检出成 CRLF，
+# 拷到 Linux/WSL 执行会报 "bad interpreter: /bin/bash^M"。
+/.gitattributes text eol=lf
+*.sh    text eol=lf
+*.bash  text eol=lf
+*.py    text eol=lf
+# Windows 脚本：批处理必须是 CRLF，LF 会让部分 cmd 版本的 goto 标签解析失败。
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+*.ps1   text eol=crlf

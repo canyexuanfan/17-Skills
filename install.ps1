@@ -1,4 +1,4 @@
-# 17-Skills 一键安装器（Windows PowerShell）
+﻿# 17-Skills 一键安装器（Windows PowerShell）
 # 用法：
 #   .\install.ps1                          # 交互式选择
 #   .\install.ps1 -Skill xweb              # 安装单个 Skill

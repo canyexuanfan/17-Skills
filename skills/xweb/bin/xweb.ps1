@@ -1,4 +1,4 @@
-# xweb.ps1 — Windows 启动器（等价于 bin/xweb）
+﻿# xweb.ps1 — Windows 启动器（等价于 bin/xweb）
 #
 #   .\bin\xweb.ps1 elonmusk
 #   .\bin\xweb.ps1 login --cookie "auth_token=...; ct0=..."
