@@ -155,9 +155,10 @@
 | 社区与官方重合度 | 本机 SkillHub 索引 69,953 条，slug 或显示名能对上官方库的仅 **9.1%**，90.9% 社区独有 |
 | 深检缓存包来源核查 | `cache/` 47 个包中 43 个在官方 75,809 条索引里能查到（`source=builtin, status=published`），4 个 0 命中：`omni-image-retouch` / `local-watermark-remove` / `doubao-watermark-remover` / `viral-article-writer` |
 | 新「一键安装」列 | ✅ 官方条目出 `✅ name`（如 `remove-visible-watermark`）、社区独家出 `⚠ 社区`、专家出 `⚠ 专家`；表尾「安装可行性」给汇总 |
-| 同款映射（只认 slug） | ✅ `u_a524ee38/qushuiyin` → `✅ qushuiyin`（官方 `skill_2109480680994836480`）；`eraser-watermark` 显示名「图片去水印」在官方库有 **8 个**同名技能，判为「无法确定，不能自动装」——按显示名映射会装错 |
-| `--installable-only` | ✅ 同一查询过滤掉 4 条社区专属 + 6 条专家，余 6 条全部可装，stderr 说明过滤条数 |
-| `--json` 新字段 | ✅ 每条含 `name` 与 `install: {ok, name, official_id, reason, note}` |
+| 同款映射（只认 slug） | ✅ `u_a524ee38/qushuiyin` → `✅ qushuiyin`（官方 `skill_2109480680994836480`）；`eraser-watermark` 显示名「图片去水印」在官方库有 **8 个**同名技能，判为「待定」——不能凭显示名认定同款。注意这是"认错对象"的风险，不是"按 name 安装会装错" |
+| 安装精确性（本次实测） | ✅ 三个对照：跳过搜索 install `invoice-expense-report` → `refused`；先搜「发票 报销」再 install 同一 name → `installed`；`content-removal` 搜中文名不在前 5 → `refused`，改搜英文名命中 → `installed`。证明「搜不到」是召回问题，install 本身按唯一 name 精确执行 |
+| `--installable-only` | ✅ 同一查询过滤掉 4 条社区来源 + 6 条专家，余 6 条官方条目，stderr 说明过滤条数 |
+| `--json` 新字段 | ✅ 每条含 `name` 与 `install: {ok, name, official_id, reason, note, search_hints}` |
 | `--check-package` | ✅ 通过 |
 
 ## 已知边界（未实测/不支持）

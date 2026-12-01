@@ -1291,12 +1291,15 @@ def inspect_skillhub_skill(owner_slug, cfg):
     return out
 
 # ---------------- 输出 ----------------
-# ---------------- 可安装性判定（装得上才算推荐到位） ----------------
-# 检索池有四个源，但宿主的安装通道（search_and_install_skills）只覆盖官方运营市场的技能。
-# SkillHub 社区市场的条目多数在官方库没有对应记录，客户端「技能市场」同样搜不到——
-# 实测本机 SkillHub 索引 69953 条里，只有 9.1% 能在官方库找到同名条目，其余 90.9% 社区专属。
-# 不标可安装性就会出现「查得到、装不上」，最后只能从深检缓存的 zip 手动装：
-# 装上了也不受市场管理，不会跟随更新。
+# ---------------- 可安装性（叫「装得上才算推荐到位」不对，叫「怎么把这个名字搜出来」才对） ----------------
+# 2026-12-01 实测推翻了原先的判定：宿主安装通道的硬条件不是「官方库有没有这条」，
+# 而是「这个 name 在本会话的 search 结果里出现过没有」。同一个 name（invoice-expense-report）：
+#   跳过搜索直接 install → refused: not in the marketplace catalog
+#   先 search「发票 报销」命中，再 install 同一个 name → installed
+# 那句 not in the marketplace catalog 是误导文案，真实含义是「不在本次搜索召回集」。
+# 而 search 每次最多回 5 条，同名多的品类（「图片去水印」官方挂 8 条）目标会被挤掉。
+# 所以本模块输出的是「确切 name + 把它搜出来的关键词」，不是「能不能装」的结论。
+# SkillHub 社区条目仍要区分：slug 与官方库对不上的，不能按显示名猜（会装成另一个技能）。
 _OFF_IDX = {"sig": None, "by_name": {}, "by_disp": {}}
 
 
@@ -1319,14 +1322,18 @@ def _official_install_index(cfg):
         if not nm:
             continue
         rec = {"name": nm, "id": s.get("skill_id"),
-               "display": s.get("display_name") or s.get("display_name_zh") or nm}
+               "display": s.get("display_name") or s.get("display_name_zh") or nm,
+               "desc": (s.get("description_zh") or s.get("description") or "")[:200]}
         by_name.setdefault(nm.lower(), rec)
-        # 显示名必须收集成列表：「图片去水印」这类通用名在官方库有多条同名技能，
-        # 取第一条会把社区技能错配成另一个官方技能——用户装完发现是别的东西。
+        # 显示名收集成列表：同名多条（官方 8 条都叫「图片去水印」）说明中文名召回
+        # 会被宿主搜索的前 5 条截断，需改用唯一 slug 去搜。安装本身按 name 精确指定，
+        # 同名不存在「装错」的问题——装错只在拿显示名去猜对应项时才会发生。
+        # 必须按 name 去重：display_name 与 display_name_zh 通常完全相同，
+        # 两个字段都 append 会让每条技能都被当成「有 2 条同名」，导致搜词永远退化成 slug。
         for k in ("display_name", "display_name_zh"):
             v = (s.get(k) or "").strip()
-            if v:
-                by_disp.setdefault(v, []).append(rec)
+            if v and all(x["name"] != nm for x in by_disp.setdefault(v, [])):
+                by_disp[v].append(rec)
     _OFF_IDX.update({"sig": sig, "by_name": by_name, "by_disp": by_disp})
     return by_name, by_disp
 
@@ -1335,10 +1342,45 @@ def _norm_disp(s):
     return re.sub(r"\s+", " ", (s or "")).strip()
 
 
-def annotate_install(results, cfg):
-    """给每条候选打 install 标记，并统计可安装/社区专属条数。
+_DISP_SPLIT = re.compile(r"[|｜/／·・—–（(【\[：:]")
 
-    install = {"ok": bool, "name": 可安装名, "reason": 不可安装原因}
+
+def _search_hints(display, name, prefer_slug=False):
+    """生成把该技能从宿主安装通道里「搜出来」的关键词，按命中率排序。
+
+    宿主 search 每次最多返回 5 条，同名多的品类（如「图片去水印」官方挂 8 条）
+    目标会被挤出前 5——这不是「装不上」，是「没搜到」。所以安装环节真正需要的是
+    一组可轮试的关键词，而不是一个能不能装的布尔值。
+
+    prefer_slug：同名多条时（官方 8 条都叫「图片去水印」），中文名搜出来 5 条全是同名，
+    用户得逐条点开比对，所以优先给 slug——实测 content-removal 用英文名单独命中 1 条。
+    这里只是「更快定位到目标」，不是「按 name 装会装错」：安装传入的 name 是唯一的。
+    """
+    hints = []
+    nm = (name or "").strip()
+    if prefer_slug and nm:
+        hints.append(nm)
+    for part in _DISP_SPLIT.split(display or ""):
+        p = part.strip(" ）)】]\"'")
+        if len(p) >= 2 and p not in hints:
+            hints.append(p)
+    if nm and nm.lower() not in [h.lower() for h in hints]:
+        hints.append(nm)
+    return hints[:4]
+
+
+def annotate_install(results, cfg):
+    """给每条候选打 install 标记：要装的确切 name + 把它搜出来的关键词。
+
+    实测结论（2026-12-01，宿主 search_and_install_skills）：
+      install 的硬条件只有一个——该 name 必须在本会话某次 search 的结果里出现过。
+      跳过搜索直接 install 会返回 "not in the marketplace catalog"，这句是**误导文案**：
+      真实含义是「不在本次搜索召回集」，不代表市场没有这个技能。同一个 name，
+      先 search 命中再 install 就 installed，跳过搜索就 refused，两次结果只差这一步。
+
+    所以「能不能装」不能用静态字段判定。本函数只回答两件事：
+      ① 要装的确切 name（官方 slug）
+      ② 用哪些词能把它搜出来（search_hints，按命中率排序）
     """
     by_name, by_disp = _official_install_index(cfg)
     stats = {"total": 0, "installable": 0, "community_only": 0, "expert": 0}
@@ -1357,22 +1399,29 @@ def annotate_install(results, cfg):
                 rec = by_name.get((c.get("name") or c.get("slug") or "").lower())
                 if rec:
                     c["install"] = {"ok": True, "name": rec["name"], "official_id": rec["id"],
+                                    "search_hints": _search_hints(
+                                        rec["display"], rec["name"],
+                                        prefer_slug=len(by_disp.get(_norm_disp(rec["display"])) or []) > 1),
                                     "note": "与官方市场同名同款（slug 一致），按官方名安装"}
                     stats["installable"] += 1
                     continue
                 same = by_disp.get(_norm_disp(c.get("title"))) or []
-                # 只认 slug 完全一致。显示名是营销文案，官方库里「图片去水印」这类通用名
-                # 往往挂着好几条不同技能，按显示名去映射会让用户装上另一个东西——
-                # 宁可如实标「装不上」，也不能装错。
-                why = ("仅社区市场：官方库有 %d 个同名技能，无法确定是哪一个，不能自动装" % len(same)
-                       if len(same) > 1 else
-                       "仅社区市场：官方库无同名条目，一键安装与客户端技能市场都搜不到")
-                c["install"] = {"ok": False, "reason": why}
+                # slug 不一致说明官方库里没有同款。显示名相同不代表是同一个技能：
+                # 「图片去水印」官方挂 8 条不同东西，按名字当成同一个会装错。
+                # 但安装本身按 name 精确指定不会错——这里纠结的是「这个社区条目
+                # 到底对应官方哪一条」，不是安装机制会找错名字。
+                why = ("官方市场无同 slug 条目；有 %d 个同名技能但不能认定是同一款" % len(same)
+                       if len(same) > 1 else "官方市场无同 slug 条目，可能仅社区分发")
+                c["install"] = {"ok": False, "reason": why,
+                                "search_hints": _search_hints(c.get("title"), c.get("name") or c.get("slug"))}
                 stats["community_only"] += 1
                 continue
             nm = (c.get("name") or "").strip()
             if nm:
-                c["install"] = {"ok": True, "name": nm}
+                disp = c.get("title") or nm
+                same = by_disp.get(_norm_disp(disp)) or []
+                c["install"] = {"ok": True, "name": nm,
+                                "search_hints": _search_hints(disp, nm, prefer_slug=len(same) > 1)}
                 stats["installable"] += 1
             else:
                 c["install"] = {"ok": False, "reason": "数据源未提供可安装名"}
@@ -1382,13 +1431,15 @@ def annotate_install(results, cfg):
 def _install_cell(c):
     ins = c.get("install") or {}
     if ins.get("ok"):
-        return "✅ `%s`" % ins.get("name")
-    why = ins.get("reason") or ""
-    if "专家" in why:
-        return "⚠ 专家"
-    if "社区" in why:
-        return "⚠ 社区"
-    return "⚠ 不可装"
+        return "✅"
+    return "⚠ 专家" if "专家" in (ins.get("reason") or "") else "⚠ 待定"
+
+
+def _hint_cell(c):
+    """安装时要拿去 search 的第一个关键词。官方条目就是它的中文显示名。"""
+    ins = c.get("install") or {}
+    hints = ins.get("search_hints") or []
+    return hints[0] if hints else "-"
 
 
 def render_md(query, results):
@@ -1410,18 +1461,18 @@ def render_md(query, results):
             lines.append(f"- 实时 API 返回 Top {len(res['top'])}")
         if res["top"]:
             lines.append("")
-            lines.append("| 综合分 | 契合 | **质量** | 效果 | 热度 | 活跃 | 权威 | 名称 | 来源ID | 更新 | 热度原始值 | 一键安装 |")
-            lines.append("|---:|---:|---:|---:|---:|---:|---:|---|---|---|---:|---|")
+            lines.append("| 综合分 | 契合 | **质量** | 效果 | 热度 | 活跃 | 权威 | 名称 | 来源ID | 更新 | 搜词 | 安装 |")
+            lines.append("|---:|---:|---:|---:|---:|---:|---:|---|---|---|---|---|")
             for c in res["top"]:
                 if "scores" not in c:  # 实时 API 条目，无本地打分
                     extra = c.get("downloads", c.get("use_stat", ""))
-                    lines.append(f"| - | - | - | - | - | - | - | {c.get('title','')} | {c.get('id','')} | - | {extra} | {_install_cell(c)} |")
+                    lines.append(f"| - | - | - | - | - | - | - | {c.get('title','')} | {c.get('id','')} | - | {_hint_cell(c)} | {_install_cell(c)} |")
                     continue
                 s = c["scores"]
                 lines.append(f"| {s['total']:.3f} | {s['relevance']:.2f} | {s.get('quality', 0):.2f} | "
                              f"{s.get('adoption', 0):.2f} | {s['popularity']:.2f} | "
                              f"{s['freshness']:.2f} | {s['authority']:.2f} | {c['title']} | {c['id']} | "
-                             f"{c['updated'] or '-'} | {c['pop_raw']} | {_install_cell(c)} |")
+                             f"{c['updated'] or '-'} | {_hint_cell(c)} | {_install_cell(c)} |")
         lines.append("")
     # 跨源速览：质量/契合/权威跨源可比；热度跨源不可比
     pool = [c for src, res in results.items() for c in res.get("top", [])[:3] if "scores" in c]
@@ -1451,19 +1502,27 @@ def render_md(query, results):
                 pt += 1
     total = ok + sh + ex + pt
     if total:
-        lines.append("## 安装可行性")
+        lines.append("## 安装")
         lines.append("")
-        tail = []
-        if sh:
-            tail.append(f"**{sh} 条社区专属**（SkillHub 有、官方库无同款条目，一键安装与客户端技能市场都搜不到）")
+        parts = []
+        if ok:
+            parts.append("**%d 条在官方市场**（可装）" % ok)
         if ex:
-            tail.append(f"{ex} 条专家（在专家中心启用，非技能安装）")
-        if pt:
-            tail.append(f"{pt} 条缺可安装名")
-        lines.append(f"- 共 {total} 条：**{ok} 条可一键安装**" + ("；" + "；".join(tail) if tail else ""))
+            parts.append("%d 条专家（在专家中心启用，不走技能安装）" % ex)
         if sh:
-            lines.append("- 社区专属条目仅作能力参考；给用户推荐「要装」的结论时，优先选可一键安装的那条，"
-                         "或明确告知它装不上并给出官方同功能替代")
+            parts.append("%d 条社区来源待确认" % sh)
+        if pt:
+            parts.append("%d 条缺少可安装名" % pt)
+        lines.append("- 共 %d 条：%s" % (total, "；".join(parts)))
+        lines.append("")
+        lines.append("**装法**：`search_and_install_skills` 必须先 search 再 install，两步都不可省。")
+        lines.append("- 跳过搜索直接 install 会返回 `not in the marketplace catalog`——这是**误导文案**，"
+                     "真实含义是「本次会话没搜到它」，不是市场里没有。同名换个词重搜即可装上。")
+        lines.append("- search 每次最多回 5 条，同名多的品类会把目标挤出前 5：「图片去水印」官方挂了 8 条，"
+                     "目标排第 6 就「搜不到」。先按「搜词」列的词搜，不中再拿英文 name 精确搜一次。")
+        if sh:
+            lines.append("- 社区来源的几条：官方市场没有同 slug 条目，按「搜词」列自行搜一次确认；"
+                         "确认市场里没有才走手动安装，并如实说明它不受市场管理与更新。")
         lines.append("")
     return "\n".join(lines)
 
@@ -1817,7 +1876,7 @@ def main():
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--live", action="store_true", help="同时实时调用在线 API 补搜")
     ap.add_argument("--installable-only", action="store_true",
-                    help="只保留能一键安装的候选（过滤掉 SkillHub 社区专属：搜得到但装不上）")
+                    help="只保留官方市场有据可查的候选（过滤社区来源与专家）")
     ap.add_argument("--inspect", metavar="ID[,ID...]",
                     help="源码级深检（可逗号分隔批量）：官方技能传 skill_id，SkillHub 传 owner/slug")
     ap.add_argument("--stats", action="store_true", help="查看数据源新鲜度与缓存状态")
@@ -1924,7 +1983,7 @@ def main():
             render_radar_svg(pool, args.radar, f"market-lens：{args.query[:20]}")
             print(f"玫瑰图已生成: {args.radar}")
     if args.installable_only and (istats.get("community_only") or istats.get("expert")):
-        print(f"[i] 已过滤掉 {istats['community_only']} 条社区专属（搜得到、装不上）"
+        print(f"[i] 已过滤掉 {istats['community_only']} 条社区来源（官方市场未见同款）"
               f"与 {istats['expert']} 条专家（走专家中心）；要看它们做能力参考就去掉 --installable-only",
               file=sys.stderr)
     if args.json:
