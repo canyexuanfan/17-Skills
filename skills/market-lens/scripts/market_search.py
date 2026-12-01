@@ -384,6 +384,10 @@ def search(query, cfg, sources, top):
             "top": [
                 {
                     "title": r["title"], "id": r["id"], "source": r["source"],
+                    # name 是安装通道唯一认得的标识（官方=英文 slug，SkillHub=slug）。
+                    # 原来这个字段被丢掉，只输出中文 title 与内部 id，导致安装时只能凭中文
+                    # 名称重新猜搜一遍——搜不到就以为"市场上没有"，实际是搜法不对。
+                    "name": r["name"],
                     "version": r["version"],
                     "scores": {"total": round(t, 4), "relevance": round(rel, 4),
                                "quality": round(qu, 4), "adoption": round(ad, 4),
@@ -1287,6 +1291,106 @@ def inspect_skillhub_skill(owner_slug, cfg):
     return out
 
 # ---------------- 输出 ----------------
+# ---------------- 可安装性判定（装得上才算推荐到位） ----------------
+# 检索池有四个源，但宿主的安装通道（search_and_install_skills）只覆盖官方运营市场的技能。
+# SkillHub 社区市场的条目多数在官方库没有对应记录，客户端「技能市场」同样搜不到——
+# 实测本机 SkillHub 索引 69953 条里，只有 9.1% 能在官方库找到同名条目，其余 90.9% 社区专属。
+# 不标可安装性就会出现「查得到、装不上」，最后只能从深检缓存的 zip 手动装：
+# 装上了也不受市场管理，不会跟随更新。
+_OFF_IDX = {"sig": None, "by_name": {}, "by_disp": {}}
+
+
+def _official_install_index(cfg):
+    """官方技能库的 name / display_name 索引，按文件 mtime 缓存，用于判断候选能否一键安装。"""
+    meta = (cfg.get("sources") or {}).get("official_skills") or {}
+    path = src_path(meta) if meta else ""
+    if not path or not os.path.exists(path):
+        return {}, {}
+    try:
+        st = os.stat(path)
+        sig = (path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+    if sig is not None and _OFF_IDX["sig"] == sig:
+        return _OFF_IDX["by_name"], _OFF_IDX["by_disp"]
+    by_name, by_disp = {}, {}
+    for s in iter_ndjson(path):
+        nm = (s.get("name") or "").strip()
+        if not nm:
+            continue
+        rec = {"name": nm, "id": s.get("skill_id"),
+               "display": s.get("display_name") or s.get("display_name_zh") or nm}
+        by_name.setdefault(nm.lower(), rec)
+        # 显示名必须收集成列表：「图片去水印」这类通用名在官方库有多条同名技能，
+        # 取第一条会把社区技能错配成另一个官方技能——用户装完发现是别的东西。
+        for k in ("display_name", "display_name_zh"):
+            v = (s.get(k) or "").strip()
+            if v:
+                by_disp.setdefault(v, []).append(rec)
+    _OFF_IDX.update({"sig": sig, "by_name": by_name, "by_disp": by_disp})
+    return by_name, by_disp
+
+
+def _norm_disp(s):
+    return re.sub(r"\s+", " ", (s or "")).strip()
+
+
+def annotate_install(results, cfg):
+    """给每条候选打 install 标记，并统计可安装/社区专属条数。
+
+    install = {"ok": bool, "name": 可安装名, "reason": 不可安装原因}
+    """
+    by_name, by_disp = _official_install_index(cfg)
+    stats = {"total": 0, "installable": 0, "community_only": 0, "expert": 0}
+    for src, res in results.items():
+        for c in (res.get("top") or []):
+            if not isinstance(c, dict) or "error" in c:
+                continue
+            stats["total"] += 1
+            low = (src or "").lower()
+            if "expert" in low:
+                c["install"] = {"ok": False, "reason": "专家：在专家中心启用，不走技能安装通道"}
+                stats["expert"] += 1
+                continue
+            if "skillhub" in low:
+                # 实时 API 条目只有 slug 没有 name（离线索引里 name 就是 slug），两个都认
+                rec = by_name.get((c.get("name") or c.get("slug") or "").lower())
+                if rec:
+                    c["install"] = {"ok": True, "name": rec["name"], "official_id": rec["id"],
+                                    "note": "与官方市场同名同款（slug 一致），按官方名安装"}
+                    stats["installable"] += 1
+                    continue
+                same = by_disp.get(_norm_disp(c.get("title"))) or []
+                # 只认 slug 完全一致。显示名是营销文案，官方库里「图片去水印」这类通用名
+                # 往往挂着好几条不同技能，按显示名去映射会让用户装上另一个东西——
+                # 宁可如实标「装不上」，也不能装错。
+                why = ("仅社区市场：官方库有 %d 个同名技能，无法确定是哪一个，不能自动装" % len(same)
+                       if len(same) > 1 else
+                       "仅社区市场：官方库无同名条目，一键安装与客户端技能市场都搜不到")
+                c["install"] = {"ok": False, "reason": why}
+                stats["community_only"] += 1
+                continue
+            nm = (c.get("name") or "").strip()
+            if nm:
+                c["install"] = {"ok": True, "name": nm}
+                stats["installable"] += 1
+            else:
+                c["install"] = {"ok": False, "reason": "数据源未提供可安装名"}
+    return stats
+
+
+def _install_cell(c):
+    ins = c.get("install") or {}
+    if ins.get("ok"):
+        return "✅ `%s`" % ins.get("name")
+    why = ins.get("reason") or ""
+    if "专家" in why:
+        return "⚠ 专家"
+    if "社区" in why:
+        return "⚠ 社区"
+    return "⚠ 不可装"
+
+
 def render_md(query, results):
     lines = [f"# market-lens 检索结果：{query}", ""]
     for src, res in results.items():
@@ -1306,18 +1410,18 @@ def render_md(query, results):
             lines.append(f"- 实时 API 返回 Top {len(res['top'])}")
         if res["top"]:
             lines.append("")
-            lines.append("| 综合分 | 契合 | **质量** | 效果 | 热度 | 活跃 | 权威 | 名称 | 来源ID | 更新 | 热度原始值 |")
-            lines.append("|---:|---:|---:|---:|---:|---:|---:|---|---|---|---:|")
+            lines.append("| 综合分 | 契合 | **质量** | 效果 | 热度 | 活跃 | 权威 | 名称 | 来源ID | 更新 | 热度原始值 | 一键安装 |")
+            lines.append("|---:|---:|---:|---:|---:|---:|---:|---|---|---|---:|---|")
             for c in res["top"]:
                 if "scores" not in c:  # 实时 API 条目，无本地打分
                     extra = c.get("downloads", c.get("use_stat", ""))
-                    lines.append(f"| - | - | - | - | - | - | - | {c.get('title','')} | {c.get('id','')} | - | {extra} |")
+                    lines.append(f"| - | - | - | - | - | - | - | {c.get('title','')} | {c.get('id','')} | - | {extra} | {_install_cell(c)} |")
                     continue
                 s = c["scores"]
                 lines.append(f"| {s['total']:.3f} | {s['relevance']:.2f} | {s.get('quality', 0):.2f} | "
                              f"{s.get('adoption', 0):.2f} | {s['popularity']:.2f} | "
                              f"{s['freshness']:.2f} | {s['authority']:.2f} | {c['title']} | {c['id']} | "
-                             f"{c['updated'] or '-'} | {c['pop_raw']} |")
+                             f"{c['updated'] or '-'} | {c['pop_raw']} | {_install_cell(c)} |")
         lines.append("")
     # 跨源速览：质量/契合/权威跨源可比；热度跨源不可比
     pool = [c for src, res in results.items() for c in res.get("top", [])[:3] if "scores" in c]
@@ -1329,6 +1433,37 @@ def render_md(query, results):
         lines.append("|---:|---:|---|---|---:|")
         for c in pool[:8]:
             lines.append(f"| {c['scores'].get('quality', 0):.2f} | {c['scores']['relevance']:.2f} | {c['title']} | {c['source']} | {c['scores']['total']:.3f} |")
+        lines.append("")
+    # 安装可行性小结：把「查得到但装不上」直接摆出来，避免推荐完到安装环节才卡住
+    ok = pt = sh = ex = 0
+    for res in results.values():
+        for c in (res.get("top") or []):
+            ins = (c or {}).get("install")
+            if not ins:
+                continue
+            if ins.get("ok"):
+                ok += 1
+            elif "专家" in (ins.get("reason") or ""):
+                ex += 1
+            elif "社区" in (ins.get("reason") or ""):
+                sh += 1
+            else:
+                pt += 1
+    total = ok + sh + ex + pt
+    if total:
+        lines.append("## 安装可行性")
+        lines.append("")
+        tail = []
+        if sh:
+            tail.append(f"**{sh} 条社区专属**（SkillHub 有、官方库无同款条目，一键安装与客户端技能市场都搜不到）")
+        if ex:
+            tail.append(f"{ex} 条专家（在专家中心启用，非技能安装）")
+        if pt:
+            tail.append(f"{pt} 条缺可安装名")
+        lines.append(f"- 共 {total} 条：**{ok} 条可一键安装**" + ("；" + "；".join(tail) if tail else ""))
+        if sh:
+            lines.append("- 社区专属条目仅作能力参考；给用户推荐「要装」的结论时，优先选可一键安装的那条，"
+                         "或明确告知它装不上并给出官方同功能替代")
         lines.append("")
     return "\n".join(lines)
 
@@ -1681,6 +1816,8 @@ def main():
     ap.add_argument("--sources", default="all")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--live", action="store_true", help="同时实时调用在线 API 补搜")
+    ap.add_argument("--installable-only", action="store_true",
+                    help="只保留能一键安装的候选（过滤掉 SkillHub 社区专属：搜得到但装不上）")
     ap.add_argument("--inspect", metavar="ID[,ID...]",
                     help="源码级深检（可逗号分隔批量）：官方技能传 skill_id，SkillHub 传 owner/slug")
     ap.add_argument("--stats", action="store_true", help="查看数据源新鲜度与缓存状态")
@@ -1763,12 +1900,6 @@ def main():
         args.live = True
         print("[i] 未检测到本地索引（新装或换机后常见），已自动改用实时 API 检索。"
               "需要全量离线检索请先运行 scripts/pull_snapshot.py", file=sys.stderr)
-    if args.radar:
-        pool = [c for src, res in results.items() for c in res.get("top", [])[:3] if "scores" in c]
-        if pool:
-            render_radar_svg(pool, args.radar, f"market-lens：{args.query[:20]}")
-            print(f"玫瑰图已生成: {args.radar}")
-
     if args.live:
         # label 里必须写清覆盖范围：实时只取关键词命中的头部若干条，
         # 与「全量 24 万条本地索引」完全不是一个量级，长得一样会让人误以为已全量覆盖。
@@ -1778,6 +1909,24 @@ def main():
         results["_live_official_skills"] = {
             "label": f"官方技能(实时API·仅关键词命中前 {args.top} 条)", 
             "top": live_official(args.query, cfg, "skills", args.top)}
+
+    # 先判可安装性（含 --live 补进来的条目），再出图/出表，保证两处口径一致
+    istats = annotate_install(results, cfg)
+    if args.installable_only:
+        for res in results.values():
+            if isinstance(res.get("top"), list):
+                res["top"] = [c for c in res["top"]
+                              if not isinstance(c, dict) or "error" in c
+                              or (c.get("install") or {}).get("ok")]
+    if args.radar:
+        pool = [c for res in results.values() for c in (res.get("top") or [])[:3] if "scores" in c]
+        if pool:
+            render_radar_svg(pool, args.radar, f"market-lens：{args.query[:20]}")
+            print(f"玫瑰图已生成: {args.radar}")
+    if args.installable_only and (istats.get("community_only") or istats.get("expert")):
+        print(f"[i] 已过滤掉 {istats['community_only']} 条社区专属（搜得到、装不上）"
+              f"与 {istats['expert']} 条专家（走专家中心）；要看它们做能力参考就去掉 --installable-only",
+              file=sys.stderr)
     if args.json:
         print(json.dumps(results, ensure_ascii=False, indent=1))
     else:

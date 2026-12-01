@@ -139,8 +139,30 @@
 | 四脚本语法编译 | ✅ wb_auth / market_search / selftest_auth / pull_snapshot 全通过 |
 | 远端文件行尾 | ✅ 六个文件 CR=0，`selftest_auth.py` 已随包发布 |
 
+## v1.4.2 实测（2026-12-01，Windows 11 + Python 3.13）
+
+主题：查得到 ≠ 装得上。全部结论来自实跑，不是推断。
+
+**先记最要紧的一条：宿主安装搜索与官方市场不是同一个索引，且每次最多回 5 条。**
+
+| 测试 | 结果 |
+|---|---|
+| 官方技能按英文名搜 | ❌ `invoice-expense-report`（官方 published、未安装）→ **0 条**；改搜「发票 报销」→ 第 1 条就是它 |
+| 官方技能按英文名搜（反例） | ✅ `content-removal` → 单独命中 1 条。同一通道对英文名时灵时不灵，不能赌 |
+| 官方技能按中文名搜，却被同名挤出 | ❌ `content-removal`（未安装，display_name 恰好是「图片去水印」）搜「图片去水印」→ 返回的 5 条里没有它（是 qinghu / remove-image-watermark / kaipai / apeng / local-offline）；官方库共有 **8 个**技能叫「图片去水印」 |
+| 宿主安装搜索覆盖范围 | ❌ `search_and_install_skills` 传英文 slug `invoice-expense-report` → 0 条；传「发票 报销」→ 命中。该工具按中文展示名/描述匹配，覆盖官方库的一部分 |
+| 社区技能能否被宿主搜到 | ❌ `omni-image-retouch` → 0 条；`爆款文章成稿体检器`（社区）→ 返回的是另外 3 个官方技能，不是它 |
+| 社区与官方重合度 | 本机 SkillHub 索引 69,953 条，slug 或显示名能对上官方库的仅 **9.1%**，90.9% 社区独有 |
+| 深检缓存包来源核查 | `cache/` 47 个包中 43 个在官方 75,809 条索引里能查到（`source=builtin, status=published`），4 个 0 命中：`omni-image-retouch` / `local-watermark-remove` / `doubao-watermark-remover` / `viral-article-writer` |
+| 新「一键安装」列 | ✅ 官方条目出 `✅ name`（如 `remove-visible-watermark`）、社区独家出 `⚠ 社区`、专家出 `⚠ 专家`；表尾「安装可行性」给汇总 |
+| 同款映射（只认 slug） | ✅ `u_a524ee38/qushuiyin` → `✅ qushuiyin`（官方 `skill_2109480680994836480`）；`eraser-watermark` 显示名「图片去水印」在官方库有 **8 个**同名技能，判为「无法确定，不能自动装」——按显示名映射会装错 |
+| `--installable-only` | ✅ 同一查询过滤掉 4 条社区专属 + 6 条专家，余 6 条全部可装，stderr 说明过滤条数 |
+| `--json` 新字段 | ✅ 每条含 `name` 与 `install: {ok, name, official_id, reason, note}` |
+| `--check-package` | ✅ 通过 |
+
 ## 已知边界（未实测/不支持）
 
 - 未在 macOS/Linux 验证（登录态解密路径为 Windows 专属；SkillHub 免登录功能跨平台应可用）
 - 静态分析不能替代运行时沙箱；动态行为不在检测范围
 - 深检缓存依赖磁盘空间（每包约几十 KB~几 MB）
+- **社区专属技能装不了是设计边界**：宿主的技能安装通道只覆盖官方市场，本技能没有能力把社区技能"变成"可安装。要么换官方同功能替代，要么经用户同意后手动放包（不受市场管理与更新）
