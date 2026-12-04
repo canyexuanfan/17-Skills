@@ -1074,8 +1074,20 @@ def _download_skill_zip(du, zp):
         return False
     return os.path.exists(zp) and os.path.getsize(zp) > 100
 
-def _inspect_one_official(s):
-    """下载（带本地缓存+坏缓存自愈）并分析单个官方技能包"""
+def _zip_valid(zp):
+    """校验文件是结构完整的 zip 包（含至少一个条目）。
+
+    快照里的 CDN 签名 URL 过期时，对象存储返回的是 XML/HTML 错误页（体积常 >100 字节），
+    单看大小会误判下载成功；这里补一道结构校验兜底。
+    """
+    try:
+        with zipfile.ZipFile(zp) as z:
+            return bool(z.namelist())
+    except Exception:
+        return False
+
+def _inspect_one_official(s, cfg=None):
+    """下载（带本地缓存+坏缓存自愈+签名 URL 过期实时刷新）并分析单个官方技能包"""
     du = s.get("download_url")
     out = {"title": s.get("display_name"), "id": s.get("skill_id"),
            "version": s.get("version"), "desc": s.get("description_zh") or s.get("description")}
@@ -1083,19 +1095,42 @@ def _inspect_one_official(s):
         return {**out, "error": "该技能无 download_url（可能为服务化技能）"}
     os.makedirs(CACHE_DIR, exist_ok=True)
     zp = os.path.join(CACHE_DIR, (s.get("skill_id") or "unknown") + ".zip")
-    out["from_cache"] = os.path.exists(zp) and os.path.getsize(zp) > 100
-    if not out["from_cache"]:
-        if not _download_skill_zip(du, zp):
-            return {**out, "error": "下载失败（网络抖动可重跑）"}
+
+    def _fresh_urls():
+        """快照签名 URL 过期（403）时的兜底：实时反查当前记录，拿新签名的 download_url。"""
+        if cfg is None:
+            return []
+        fresh = _live_skill_by_id(s.get("skill_id") or "", cfg)
+        fdu = (fresh or {}).get("download_url")
+        return [fdu] if fdu and fdu != du else []
+
+    def _try_download():
+        """按候选 URL（快照 URL → 实时刷新 URL）依次下载并校验 zip 结构，成功返回 True。"""
+        for url in [du] + _fresh_urls():
+            if _download_skill_zip(url, zp) and _zip_valid(zp):
+                return True
+            if os.path.exists(zp):   # 下载到错误页/坏包 → 清掉再试下一个候选
+                try:
+                    os.unlink(zp)
+                except OSError:
+                    pass
+        return False
+
+    out["from_cache"] = os.path.exists(zp) and os.path.getsize(zp) > 100 and _zip_valid(zp)
+    if not out["from_cache"] and not _try_download():
+        diag = ("；".join(_AUTH_DIAG) + "。") if _AUTH_DIAG else ""
+        return {**out, "error": "下载失败：本地快照的 CDN 签名 URL 可能已过期（403），"
+                                "实时刷新签名也未成功。" + diag
+                                + "可重跑一次；或运行 pull_snapshot.py 刷新索引后再试"}
     sg = _inspect_zip(zp, out["desc"] or "")
-    if sg["errors"]:  # 缓存文件损坏 → 清掉重下一次
+    if sg["errors"]:  # 缓存文件损坏 → 清掉重下一次（同样会实时刷新签名 URL）
         try:
             os.unlink(zp)
         except OSError:
             pass
-        if not _download_skill_zip(du, zp):
-            return {**out, "error": "下载失败（重下后仍异常）"}
         out["from_cache"] = False
+        if not _try_download():
+            return {**out, "error": "下载失败（重下后仍异常）"}
         sg = _inspect_zip(zp, out["desc"] or "")
         if sg["errors"]:
             return {**out, "error": "; ".join(sg["errors"])}
@@ -1162,7 +1197,7 @@ def inspect_official_skills(skill_ids, cfg):
                         "error": "skill_id 不在本地快照中，实时反查也未命中。" + hint
                                  + "确认 id 是否正确；或先运行 scripts/pull_snapshot.py 建本地索引"})
         else:
-            out.append(_inspect_one_official(rec))
+            out.append(_inspect_one_official(rec, cfg))
     return out
 
 SH_FILE_BASE = "https://api.skillhub.cn/api/v1/skills"

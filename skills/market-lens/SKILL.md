@@ -8,7 +8,7 @@ description_en: "Say what you need in one sentence, and search all 76k official 
 examples_zh: ["帮我找个能把 PDF 转成 Markdown 的技能", "有没有能做发票识别报销的 skill？对比一下哪个最好", "我想做小红书图文，该装哪些技能？帮我一并装上"]
 examples_en: ["Find me a skill that converts PDF to Markdown", "Any skill for invoice recognition and reimbursement? Compare the top ones", "I want to make Xiaohongshu image posts. Which skills should I install?"]
 category: productivity-tools
-version: 1.4.3
+version: 1.4.4
 author: 十七°
 ---
 
